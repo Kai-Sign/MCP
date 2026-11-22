@@ -27,6 +27,10 @@ import { clearSignTransaction } from './tools/clear-sign-transaction.js';
 import { formatPlain } from './cli.js';
 import { lightClients, parseLightClientConfig } from './services/light-client.js';
 import { ActivationManager, feeConfigFromEnv } from './services/activation.js';
+import { PushNotifier, SERVICE_WORKER_JS } from './services/push.js';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -58,6 +62,8 @@ export type ApprovalStatus = 'waiting' | 'approved' | 'rejected' | 'broadcast' |
 export interface Approval {
   id: string;
   createdAt: number;
+  /** When a waiting approval auto-rejects (ms since epoch); extendable from the page */
+  expiresAt?: number;
   status: ApprovalStatus;
   decidedBy?: 'browser' | 'terminal' | 'auto' | 'api' | 'timeout' | 'wallet-disconnected';
   result?: string;
@@ -88,7 +94,24 @@ export interface WalletRpcOptions {
   remote?: { rpcToken: string; approvalKey: string };
   /** Optional on-chain activation fee; RPC stays closed until it is paid */
   activation?: ActivationManager;
+  /** Web Push to the owner's phone when a transaction waits */
+  push?: PushNotifier;
+  /** Persist owner settings (approval timeout) across restarts */
+  settingsFile?: string;
 }
+
+/** Approval timeout bounds (seconds). The default leaves time to unlock the phone and read. */
+export const DEFAULT_APPROVAL_TIMEOUT_SECONDS = 180;
+export const MIN_APPROVAL_TIMEOUT_SECONDS = 30;
+export const MAX_APPROVAL_TIMEOUT_SECONDS = 1800;
+const EXTEND_SECONDS = 60;
+
+export function clampTimeoutSeconds(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_APPROVAL_TIMEOUT_SECONDS;
+  return Math.min(MAX_APPROVAL_TIMEOUT_SECONDS, Math.max(MIN_APPROVAL_TIMEOUT_SECONDS, Math.round(value)));
+}
+
+const ASSETS_DIR = fileURLToPath(new URL('../assets/', import.meta.url));
 
 /** Minimum secret length for remote mode: 128 bits as hex. */
 export const MIN_SECRET_LENGTH = 32;
@@ -281,7 +304,11 @@ interface Waiter {
 export class WalletRpcGateway {
   readonly token: string;
   readonly server: Server;
-  private readonly options: Required<Omit<WalletRpcOptions, 'onPending' | 'token' | 'host' | 'port' | 'remote' | 'activation'>> & Pick<WalletRpcOptions, 'onPending' | 'remote' | 'activation'>;
+  private readonly options: Required<Omit<WalletRpcOptions, 'onPending' | 'token' | 'host' | 'port' | 'remote' | 'activation' | 'push' | 'settingsFile' | 'approvalTimeoutMs'>>
+    & Pick<WalletRpcOptions, 'onPending' | 'remote' | 'activation' | 'push' | 'settingsFile'>;
+  /** Live approval timeout; changeable from the owner page */
+  private approvalTimeoutMs: number;
+  private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly approvals = new Map<string, Approval>();
   private readonly waiters = new Map<string, Waiter>();
   /** sender → next nonce after the highest transaction this gateway relayed */
@@ -302,14 +329,17 @@ export class WalletRpcGateway {
     this.options = {
       remote: options.remote,
       activation: options.activation,
+      push: options.push,
+      settingsFile: options.settingsFile,
       upstream: options.upstream,
       autoApprove: options.autoApprove ?? 'none',
-      approvalTimeoutMs: options.approvalTimeoutMs ?? 5 * 60_000,
       rewriteBlockTags: options.rewriteBlockTags ?? true,
       clearSign: options.clearSign ?? defaultClearSign,
       log: options.log ?? ((message: string) => console.error(message)),
       onPending: options.onPending
     };
+    this.approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_SECONDS * 1000;
+    this.loadSettings();
     this.server = createServer((req, res) => {
       this.handle(req, res).catch(error => {
         this.options.log(`[wallet-rpc] request failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -347,8 +377,54 @@ export class WalletRpcGateway {
     const waiter = this.waiters.get(id);
     if (!waiter) return false;
     this.waiters.delete(id);
+    const timer = this.timers.get(id);
+    if (timer) clearTimeout(timer);
+    this.timers.delete(id);
+    // Remove the phone notification once it is decided anywhere.
+    void this.options.push?.notify({ type: 'close', tag: `kaisign-${id}` }).catch(() => {});
     waiter.resolve({ approve, by, reason });
     return true;
+  }
+
+  get approvalTimeoutSeconds(): number {
+    return Math.round(this.approvalTimeoutMs / 1000);
+  }
+
+  /** Change the timeout for new approvals; persisted when a settings file is configured. */
+  setApprovalTimeout(seconds: number): number {
+    const clamped = clampTimeoutSeconds(seconds);
+    this.approvalTimeoutMs = clamped * 1000;
+    if (this.options.settingsFile) {
+      mkdirSync(dirname(this.options.settingsFile), { recursive: true });
+      writeFileSync(this.options.settingsFile, JSON.stringify({ approvalTimeoutSeconds: clamped }, null, 2), { mode: 0o600 });
+    }
+    return clamped;
+  }
+
+  private loadSettings(): void {
+    const file = this.options.settingsFile;
+    if (!file || !existsSync(file)) return;
+    try {
+      const saved = JSON.parse(readFileSync(file, 'utf8')) as { approvalTimeoutSeconds?: number };
+      if (saved.approvalTimeoutSeconds) this.approvalTimeoutMs = clampTimeoutSeconds(saved.approvalTimeoutSeconds) * 1000;
+    } catch { /* keep the configured default */ }
+  }
+
+  private schedule(approval: Approval): void {
+    const existing = this.timers.get(approval.id);
+    if (existing) clearTimeout(existing);
+    const delay = Math.max(0, (approval.expiresAt ?? Date.now()) - Date.now());
+    this.timers.set(approval.id, setTimeout(() => this.decide(approval.id, false, 'timeout', 'approval timed out'), delay));
+  }
+
+  /** Give a waiting approval more time (bounded by the maximum timeout from its creation). */
+  extend(id: string, seconds = EXTEND_SECONDS): number | undefined {
+    const approval = this.approvals.get(id);
+    if (!approval || approval.status !== 'waiting' || !this.waiters.has(id)) return undefined;
+    const cap = approval.createdAt + MAX_APPROVAL_TIMEOUT_SECONDS * 1000;
+    approval.expiresAt = Math.min(cap, Math.max(approval.expiresAt ?? Date.now(), Date.now()) + seconds * 1000);
+    this.schedule(approval);
+    return approval.expiresAt;
   }
 
   /** Oldest waiting approval, for single-key terminal decisions. */
@@ -499,7 +575,7 @@ export class WalletRpcGateway {
     }
 
     return new Promise(resolve => {
-      const timer = setTimeout(() => this.decide(approval.id, false, 'timeout', 'approval timed out'), this.options.approvalTimeoutMs);
+      approval.expiresAt = Date.now() + this.approvalTimeoutMs;
       // If the wallet gives up on the request, never broadcast behind its back.
       const onClose = () => {
         if (!res.writableEnded) this.decide(approval.id, false, 'wallet-disconnected', 'wallet closed the request before approval');
@@ -507,12 +583,18 @@ export class WalletRpcGateway {
       res.once('close', onClose);
       this.waiters.set(approval.id, {
         resolve: decision => {
-          clearTimeout(timer);
           res.off('close', onClose);
           resolve(decision);
         }
       });
+      this.schedule(approval);
       this.options.onPending?.(approval);
+      void this.options.push?.notify({
+        type: 'show',
+        tag: `kaisign-${approval.id}`,
+        title: `${approval.clearSign.verdict.toUpperCase()} · Approve transaction?`,
+        body: approval.clearSign.intent
+      }, Math.ceil(this.approvalTimeoutMs / 1000)).catch(() => {});
     });
   }
 
@@ -607,6 +689,10 @@ export class WalletRpcGateway {
       return;
     }
 
+    // Home Screen app files. Browsers fetch these without the token header; in remote mode
+    // the path secret already gates them, and none of them contain private data.
+    if (req.method === 'GET' && this.sendAppFile(sub, res)) return;
+
     // Owner API: the approval page only, never wallet extensions or websites.
     const ownerRequest = (!origin || selfOrigin) && secretEquals(String(req.headers['x-kaisign-token'] ?? ''), this.token);
 
@@ -638,6 +724,47 @@ export class WalletRpcGateway {
     }
     if (req.method === 'GET' && sub === '/approvals') {
       this.sendJson(req, res, 200, this.list());
+      return;
+    }
+    if (sub === '/settings') {
+      if (req.method === 'POST') {
+        const body = await this.readJson(req);
+        const seconds = Number((body as { approvalTimeoutSeconds?: unknown })?.approvalTimeoutSeconds);
+        if (!Number.isFinite(seconds)) {
+          this.sendJson(req, res, 400, { error: 'approvalTimeoutSeconds must be a number' });
+          return;
+        }
+        this.setApprovalTimeout(seconds);
+      }
+      this.sendJson(req, res, 200, {
+        approvalTimeoutSeconds: this.approvalTimeoutSeconds,
+        min: MIN_APPROVAL_TIMEOUT_SECONDS,
+        max: MAX_APPROVAL_TIMEOUT_SECONDS
+      });
+      return;
+    }
+    if (req.method === 'GET' && sub === '/push/key') {
+      this.sendJson(req, res, 200, this.options.push ? { publicKey: this.options.push.publicKey, devices: this.options.push.count } : { publicKey: null });
+      return;
+    }
+    if (req.method === 'POST' && sub === '/push/subscribe' && this.options.push) {
+      try {
+        this.options.push.subscribe(await this.readJson(req));
+        this.sendJson(req, res, 200, { ok: true, devices: this.options.push.count });
+      } catch (error) {
+        this.sendJson(req, res, 400, { error: error instanceof Error ? error.message : String(error) });
+      }
+      return;
+    }
+    if (req.method === 'POST' && sub === '/push/test' && this.options.push) {
+      const delivered = await this.options.push.notify({ type: 'show', tag: 'kaisign-test', title: 'KaiSign notifications work', body: 'You will be alerted here when a transaction waits for approval.' }, 60);
+      this.sendJson(req, res, 200, { delivered });
+      return;
+    }
+    const extendMatch = /^\/approvals\/([^/]+)\/extend$/.exec(sub);
+    if (req.method === 'POST' && extendMatch) {
+      const expiresAt = this.extend(extendMatch[1]);
+      this.sendJson(req, res, expiresAt ? 200 : 404, { ok: Boolean(expiresAt), expiresAt });
       return;
     }
     const match = /^\/approvals\/([^/]+)\/(approve|reject)$/.exec(sub);
@@ -701,6 +828,47 @@ export class WalletRpcGateway {
     });
   }
 
+  private async readJson(req: IncomingMessage): Promise<unknown> {
+    const text = await readBody(req);
+    if (text.length > 16_384) throw new Error('body too large');
+    return JSON.parse(text || 'null');
+  }
+
+  private sendAppFile(sub: string, res: ServerResponse): boolean {
+    const base = this.uiBase();
+    if (sub === '/sw.js') {
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' }).end(SERVICE_WORKER_JS);
+      return true;
+    }
+    if (sub === '/manifest.webmanifest') {
+      res.writeHead(200, { 'Content-Type': 'application/manifest+json', 'Cache-Control': 'no-cache' }).end(JSON.stringify({
+        name: 'KaiSign Approvals',
+        short_name: 'KaiSign',
+        start_url: `${base}/`,
+        scope: `${base}/`,
+        display: 'standalone',
+        background_color: '#16181d',
+        theme_color: '#16181d',
+        icons: [
+          { src: `${base}/icon-192.png`, sizes: '192x192', type: 'image/png' },
+          { src: `${base}/icon-512.png`, sizes: '512x512', type: 'image/png' }
+        ]
+      }));
+      return true;
+    }
+    const icon = /^\/icon-(180|192|512)\.png$/.exec(sub);
+    if (icon) {
+      try {
+        const png = readFileSync(`${ASSETS_DIR}icon-${icon[1]}.png`);
+        res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' }).end(png);
+      } catch {
+        res.writeHead(404).end();
+      }
+      return true;
+    }
+    return false;
+  }
+
   private sendPage(res: ServerResponse): void {
     const nonce = randomBytes(16).toString('base64');
     res.writeHead(200, {
@@ -708,7 +876,7 @@ export class WalletRpcGateway {
       'Cache-Control': 'no-store',
       // The page holds the approval token: never let another site frame or script it.
       'X-Frame-Options': 'DENY',
-      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src 'self'; worker-src 'self'; manifest-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
       'Referrer-Policy': 'no-referrer'
     });
     res.end(approvalPage(nonce, this.token, this.uiBase()));
@@ -722,8 +890,15 @@ function approvalPage(nonce: string, token: string, base: string): string {
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>KaiSign Approvals</title>
+<link rel="manifest" href="${base}/manifest.webmanifest">
+<link rel="apple-touch-icon" href="${base}/icon-180.png">
+<link rel="icon" type="image/png" href="${base}/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="KaiSign">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="theme-color" content="#16181d">
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --text:#16181d; --muted:#5d6470; --line:#e2e5ea;
           --safe:#11845b; --review:#b36b00; --reject:#c62828; --btn:#16181d; --btn-text:#fff; }
@@ -763,6 +938,13 @@ function approvalPage(nonce: string, token: string, base: string): string {
   .copy code { flex:1; background:var(--bg); padding:8px; border-radius:8px; overflow-wrap:anywhere; font-size:12px; }
   .copy button { flex:0 0 auto; padding:8px 12px; font-size:14px; }
   .ok { color:var(--safe); font-weight:600; }
+  .timer { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-top:12px; font-size:13px; color:var(--muted); }
+  .timer button { flex:0 0 auto; padding:6px 12px; font-size:13px; }
+  .settings h2 { font-size:17px; margin:0 0 8px; }
+  .setting { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 0; border-top:1px solid var(--line); flex-wrap:wrap; }
+  .setting:first-of-type { border-top:0; }
+  .setting select { font:15px system-ui,sans-serif; padding:8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); }
+  .setting button { flex:0 0 auto; padding:8px 12px; font-size:14px; }
 </style>
 </head>
 <body>
@@ -772,6 +954,12 @@ function approvalPage(nonce: string, token: string, base: string): string {
   <div id="activation"></div>
   <div id="pending"></div>
   <div id="wallet"></div>
+  <div class="card settings">
+    <h2>Settings</h2>
+    <div class="setting"><div><div>Phone notifications</div><div class="muted" id="pushState">Checking…</div></div><div><button id="pushBtn" hidden>Enable</button> <button id="pushTest" hidden>Test</button></div></div>
+    <div class="setting"><div><div>Approval time limit</div><div class="muted">After this, the wallet is told the transaction was rejected.</div></div>
+      <select id="timeout"><option value="60">1 min</option><option value="120">2 min</option><option value="180">3 min</option><option value="300">5 min</option><option value="600">10 min</option><option value="900">15 min</option><option value="1800">30 min</option></select></div>
+  </div>
   <div class="card"><strong>Recent</strong><div id="recent" class="muted">None yet.</div></div>
 </main>
 <script nonce="${nonce}">
@@ -811,6 +999,9 @@ function card(a) {
   ok.onclick = () => decide(a.id, 'approve', risky);
   no.onclick = () => decide(a.id, 'reject', false);
   act.append(ok, no); c.append(act);
+  const t = $('div', 'timer'); const left = $('span', 'countdown'); left.dataset.expires = a.expiresAt || 0;
+  const more = $('button', '', '+1 min'); more.onclick = async () => { await fetch(BASE + '/approvals/' + encodeURIComponent(a.id) + '/extend', { method:'POST', headers:{ 'X-KaiSign-Token': TOKEN } }); shown = ''; refresh(); };
+  t.append(left, more); c.append(t);
   return c;
 }
 
@@ -893,7 +1084,7 @@ async function refresh() {
       const fresh = lc.latest && typeof lc.latest.fresh === 'boolean' ? (lc.latest.fresh ? 'fresh head' : 'STALE head') : (lc.startupStage || lc.error || 'unknown');
       document.getElementById('conn').textContent = 'Node: ' + location.host + ' · chain ' + status.chainId + ' · light client: ' + fresh + ' · auto-approve: ' + status.autoApprove;
     }
-    const key = JSON.stringify(list.pending.map(a => a.id));
+    const key = JSON.stringify(list.pending.map(a => [a.id, a.expiresAt]));
     if (key !== shown) {
       shown = key;
       const box = document.getElementById('pending');
@@ -910,7 +1101,63 @@ async function refresh() {
     document.getElementById('conn').textContent = 'Gateway unreachable: ' + e.message;
   }
 }
-refresh(); setInterval(refresh, 1000);
+function tick() {
+  for (const el of document.querySelectorAll('.countdown')) {
+    const ms = Number(el.dataset.expires) - Date.now();
+    if (!ms) { el.textContent = ''; continue; }
+    const s = Math.max(0, Math.round(ms / 1000));
+    el.textContent = 'Auto-rejects in ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+}
+
+// ── Notifications (Web Push from your own node) ──
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
+const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+function b64ToBytes(b64) { const p = '='.repeat((4 - b64.length % 4) % 4); const raw = atob((b64 + p).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from(raw, c => c.charCodeAt(0)); }
+async function pushStatus() {
+  const state = document.getElementById('pushState'), btn = document.getElementById('pushBtn'), test = document.getElementById('pushTest');
+  const key = await fetch(BASE + '/push/key', H).then(r => r.json()).catch(() => ({}));
+  if (!key.publicKey) { state.textContent = 'Not available on this node.'; return; }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    state.textContent = isIOS && !standalone ? 'On iPhone: tap Share → Add to Home Screen, then open KaiSign from your Home Screen.' : 'This browser does not support notifications (a secure https:// link is required).';
+    return;
+  }
+  const reg = await navigator.serviceWorker.register(BASE + '/sw.js', { scope: BASE + '/' });
+  const sub = await reg.pushManager.getSubscription();
+  btn.hidden = false;
+  if (sub && Notification.permission === 'granted') { state.textContent = 'On for this device (' + key.devices + ' device' + (key.devices === 1 ? '' : 's') + ').'; btn.textContent = 'Re-enable'; test.hidden = false; }
+  else if (Notification.permission === 'denied') { state.textContent = 'Blocked. Allow notifications for KaiSign in Settings.'; btn.hidden = true; }
+  else { state.textContent = 'Off — you will only see transactions while this page is open.'; btn.textContent = 'Enable'; }
+}
+async function enablePush() {
+  try {
+    if (await Notification.requestPermission() !== 'granted') { pushStatus(); return; }
+    const key = await fetch(BASE + '/push/key', H).then(r => r.json());
+    const reg = await navigator.serviceWorker.ready;
+    const old = await reg.pushManager.getSubscription(); if (old) await old.unsubscribe();
+    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key.publicKey) });
+    const r = await fetch(BASE + '/push/subscribe', { method:'POST', headers:{ 'X-KaiSign-Token': TOKEN, 'Content-Type':'application/json' }, body: JSON.stringify(sub) });
+    if (!r.ok) throw new Error((await r.json()).error);
+  } catch (e) { alert('Could not enable notifications: ' + (e.message || e)); }
+  pushStatus();
+}
+document.getElementById('pushBtn').onclick = enablePush;
+document.getElementById('pushTest').onclick = () => fetch(BASE + '/push/test', { method:'POST', headers:{ 'X-KaiSign-Token': TOKEN } });
+
+// ── Approval time limit ──
+async function loadSettings() {
+  const s = await fetch(BASE + '/settings', H).then(r => r.json()).catch(() => null);
+  if (!s) return;
+  const sel = document.getElementById('timeout');
+  if (![...sel.options].some(o => Number(o.value) === s.approvalTimeoutSeconds)) {
+    const o = document.createElement('option'); o.value = s.approvalTimeoutSeconds; o.textContent = Math.round(s.approvalTimeoutSeconds / 6) / 10 + ' min'; sel.append(o);
+  }
+  sel.value = String(s.approvalTimeoutSeconds);
+}
+document.getElementById('timeout').onchange = e => fetch(BASE + '/settings', { method:'POST', headers:{ 'X-KaiSign-Token': TOKEN, 'Content-Type':'application/json' }, body: JSON.stringify({ approvalTimeoutSeconds: Number(e.target.value) }) }).then(loadSettings);
+
+pushStatus().catch(() => {}); loadSettings();
+refresh(); setInterval(refresh, 1000); setInterval(tick, 500);
 </script>
 </body>
 </html>`;
@@ -934,7 +1181,7 @@ function parseFlags(argv: string[]): Record<string, string | boolean> {
 function usage(): string {
   return [
     'Usage: kaisign-wallet-rpc [--upstream http://127.0.0.1:8545] [--port 8546] [--auto-approve none|safe]',
-    '                          [--timeout 300] [--no-rewrite-tags] [--open]',
+    '                          [--timeout 180] [--no-rewrite-tags] [--open]',
     '',
     'Point your wallet at http://127.0.0.1:8546. Every eth_sendRawTransaction is clear-signed by',
     'KaiSign and held until you approve it in the browser page, or type y / n here.',
@@ -946,7 +1193,9 @@ function usage(): string {
     '  KAISIGN_RPC_TOKEN, KAISIGN_APPROVAL_KEY   secrets (>= 32 URL-safe chars) -> /rpc/<token>, /a/<key>/',
     '  KAISIGN_PUBLIC_URL                        e.g. https://kaisign.tail1234.ts.net (for printed links)',
     '  KAISIGN_DATA_DIR                          activation state (default ./.kaisign)',
-    '  KAISIGN_FEE_RECIPIENT, KAISIGN_FEE_AMOUNT optional one-time activation fee (USDC by default)'
+    '  KAISIGN_FEE_RECIPIENT, KAISIGN_FEE_AMOUNT optional one-time activation fee (USDC by default)',
+    '  KAISIGN_PUSH=off                          disable Web Push notifications',
+    '  KAISIGN_APPROVAL_TIMEOUT_SECONDS          default 180 (30-1800); also adjustable on the approvals page'
   ].join('\n');
 }
 
@@ -970,7 +1219,7 @@ async function main(): Promise<void> {
   const port = Number(flags.port ?? process.env.KAISIGN_WALLET_RPC_PORT ?? 8546);
   const host = String(flags.host ?? process.env.KAISIGN_WALLET_RPC_HOST ?? '127.0.0.1');
   const autoApprove = String(flags['auto-approve'] ?? process.env.KAISIGN_AUTO_APPROVE ?? 'none') === 'safe' ? 'safe' : 'none';
-  const timeoutSeconds = Number(flags.timeout ?? process.env.KAISIGN_APPROVAL_TIMEOUT_SECONDS ?? 300);
+  const timeoutSeconds = clampTimeoutSeconds(Number(flags.timeout ?? process.env.KAISIGN_APPROVAL_TIMEOUT_SECONDS ?? DEFAULT_APPROVAL_TIMEOUT_SECONDS));
 
   const rpcToken = process.env.KAISIGN_RPC_TOKEN?.trim();
   const approvalKey = process.env.KAISIGN_APPROVAL_KEY?.trim();
@@ -999,6 +1248,7 @@ async function main(): Promise<void> {
   const dataDir = process.env.KAISIGN_DATA_DIR ?? '.kaisign';
   const fee = feeConfigFromEnv();
   const activation = fee ? new ActivationManager(upstreamRpc, fee, join(dataDir, 'activation.json')) : undefined;
+  const push = /^(0|false|off|no)$/i.test(process.env.KAISIGN_PUSH ?? '') ? undefined : new PushNotifier(join(dataDir, 'push.json'));
 
   // The upstream light client also verifies KaiSign registry reads when it serves Sepolia.
   lightClients.add({ url: upstream });
@@ -1015,6 +1265,8 @@ async function main(): Promise<void> {
     rewriteBlockTags: !flags['no-rewrite-tags'],
     remote,
     activation,
+    push,
+    settingsFile: join(dataDir, 'settings.json'),
     onPending: approval => {
       const bar = '━'.repeat(60);
       console.error(`\n${bar}\nKaiSign approval #${approval.id}  [${approval.clearSign.verdict.toUpperCase()}]  ${approval.clearSign.intent}\n${bar}`);
@@ -1043,7 +1295,8 @@ async function main(): Promise<void> {
     `  Activation fee : ${fee ? `${fee.amount} to ${fee.recipient} (verified on-chain by this node)` : 'none'}`,
     `  Light client   : ${upstream}${chainHint === undefined ? '   (not reachable yet — start it, the gateway will retry)' : ''}`,
     `  Auto-approve   : ${autoApprove === 'safe' ? 'SAFE verdicts (fully decoded + registry-attested)' : 'off — every transaction needs a click'}`,
-    `  Timeout        : ${timeoutSeconds}s, then the wallet sees "rejected"`
+    `  Timeout        : ${gateway.approvalTimeoutSeconds}s (change on the approvals page; ${MIN_APPROVAL_TIMEOUT_SECONDS}-${MAX_APPROVAL_TIMEOUT_SECONDS}s), then the wallet sees "rejected"`,
+    `  Notifications  : ${push ? `Web Push on (${push.count} device${push.count === 1 ? '' : 's'}) — enable on the approvals page` : 'off'}`
   ].join('\n'));
 
   if (flags.open) openBrowser(`http://127.0.0.1:${boundPort}/`);

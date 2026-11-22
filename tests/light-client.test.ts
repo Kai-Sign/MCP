@@ -79,7 +79,8 @@ describe('verifier through a light client', () => {
 
     const result = await verifier.verifyMetadata(leaf.target, leaf.chainId);
 
-    expect(result.source).toBe('leaf-verified');
+    if (result.source !== "leaf-verified") console.log("DETAILS:", result.details);
+    expect(result.source).toBe("leaf-verified");
     expect(result.verified).toBe(true);
     expect(result.registryReadVia).toBe('light-client');
     expect(result.details).toContain('Nethermind light client');

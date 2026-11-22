@@ -33,13 +33,16 @@
   textarea { width:100%; min-height:260px; font:12px/1.45 ui-monospace,Menlo,monospace; padding:10px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); }
   code { font-family:ui-monospace,Menlo,monospace; font-size:13px; overflow-wrap:anywhere; }
   .secret { background:var(--bg); padding:10px; border-radius:8px; margin-top:6px; }
+  .secret code { white-space:pre-wrap; }
   ol { padding-left:20px; margin:8px 0 0; } li { margin:6px 0; }
   .fee { display:flex; justify-content:space-between; gap:12px; align-items:baseline; flex-wrap:wrap; }
   .fee strong { font-size:20px; }
   .warn { color:var(--warn); font-size:13px; }
   .ok { color:var(--ok); }
   details summary { cursor:pointer; font-weight:600; font-size:14px; margin-top:14px; }
-  #out[hidden] { display:none; }
+  #out[hidden], #awsOut[hidden], #awsFinal[hidden], [hidden] { display:none !important; }
+  a.btnlink { display:block; text-align:center; text-decoration:none; font:600 16px system-ui,sans-serif; padding:13px 18px; border-radius:10px; background:var(--accent); color:var(--accent-text); margin:14px 0 8px; }
+  input[type=radio] { margin-top:4px; }
   a { color:inherit; }
 </style>
 </head>
@@ -49,7 +52,23 @@
   <div class="muted">A Nethermind light client plus KaiSign clear-signing on a server you rent, reachable only from your own devices. Your iPhone wallet points at it; you approve every transaction on your phone.</div>
 
   <div class="card">
-    <h2><span class="n">1</span>Choose the network</h2>
+    <h2><span class="n">1</span>Where should it run?</h2>
+    <label class="check"><input type="radio" name="host" value="aws" checked> <span><strong>AWS — one click.</strong> Opens your AWS account with everything filled in (Fargate, no servers to manage). Static address, HTTPS, nothing to install on your phone.</span></label>
+    <label class="check"><input type="radio" name="host" value="vps"> <span><strong>Any VPS — paste setup text.</strong> Cheapest. Private via Tailscale (install the Tailscale app on your phone).</span></label>
+    <div id="awsRegionRow">
+      <label for="region">AWS region</label>
+      <select id="region">
+        <option value="us-east-1">US East (N. Virginia)</option><option value="us-east-2">US East (Ohio)</option>
+        <option value="us-west-2">US West (Oregon)</option><option value="eu-west-1">Europe (Ireland)</option>
+        <option value="eu-central-1">Europe (Frankfurt)</option><option value="eu-west-2">Europe (London)</option>
+        <option value="ap-southeast-1">Asia Pacific (Singapore)</option><option value="ap-northeast-1">Asia Pacific (Tokyo)</option>
+        <option value="ap-southeast-2">Asia Pacific (Sydney)</option><option value="sa-east-1">South America (São Paulo)</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span class="n">2</span>Choose the network</h2>
     <label for="network">Network your wallet uses</label>
     <select id="network">
       <option value="mainnet">Ethereum mainnet (chain 1)</option>
@@ -62,8 +81,8 @@
     <div class="muted">The light client trusts this provider once, for its starting point; everything after that is verified on your server. Use one you trust.</div>
   </div>
 
-  <div class="card">
-    <h2><span class="n">2</span>Connect it privately with Tailscale</h2>
+  <div class="card" id="tsCard">
+    <h2><span class="n">3</span>Connect it privately with Tailscale</h2>
     <ol class="muted">
       <li>Install the <strong>Tailscale</strong> app on your iPhone and sign in.</li>
       <li>In the Tailscale admin console → <strong>DNS</strong>: enable <strong>MagicDNS</strong> and <strong>HTTPS certificates</strong>.</li>
@@ -78,14 +97,18 @@
   </div>
 
   <div class="card">
-    <h2><span class="n">3</span>Activation</h2>
+    <h2><span class="n" id="actN">3</span>Approvals &amp; activation</h2>
+    <label for="timeoutSel">Approval time limit</label>
+    <select id="timeoutSel"><option value="60">1 minute</option><option value="120">2 minutes</option><option value="180" selected>3 minutes (recommended)</option><option value="300">5 minutes</option><option value="600">10 minutes</option></select>
+    <div class="muted">How long a transaction waits for your tap before the wallet is told it was rejected. You can change it later on the approval page.</div>
+    <label>&nbsp;</label>
     <div class="fee"><span>One-time activation fee</span><strong id="feeText"></strong></div>
     <div class="muted" id="feeNote"></div>
     <details>
       <summary>Advanced</summary>
       <label class="check"><input id="auto" type="checkbox"> Auto-approve transactions KaiSign marks SAFE (fully decoded and registry-attested). Everything else still waits for you.</label>
       <label class="check"><input id="registry" type="checkbox" checked> Also verify the KaiSign registry through a second (Sepolia) light client</label>
-      <label for="ref">KaiSign code version (git commit or tag)</label>
+      <label for="ref">KaiSign code version (git commit or tag, VPS only)</label>
       <input id="ref" type="text" value="main" spellcheck="false">
       <div class="muted">Pin a commit hash you have reviewed for a fully reproducible install.</div>
     </details>
@@ -93,9 +116,49 @@
     <div class="warn" id="err"></div>
   </div>
 
+  <div id="awsOut" hidden>
+    <div class="card">
+      <h2><span class="n">4</span>Launch it in your AWS account</h2>
+      <ol>
+        <li>Sign in to AWS (create a free account if needed), then tap <strong>Launch on AWS</strong>. Everything is pre-filled.</li>
+        <li>At the bottom, tick <strong>I acknowledge that AWS CloudFormation might create IAM resources</strong> and tap <strong>Create stack</strong>.</li>
+        <li>Wait for <strong>CREATE_COMPLETE</strong> (about 5–10 minutes), open the <strong>Outputs</strong> tab, and copy <strong>NodeAddress</strong>.</li>
+      </ol>
+      <a class="btnlink" id="awsLaunch" target="_blank" rel="noopener noreferrer">Launch on AWS</a>
+      <div class="muted">Your secrets travel only inside this link's <code>#fragment</code>, which your browser hands to the AWS console without sending it over the network; AWS stores them in Secrets Manager in your account.</div>
+      <label>Your private keys (already saved in the link above; keep a copy)</label>
+      <div class="secret"><code id="awsKeys"></code></div>
+      <div class="row"><button id="saveAwsKeys">Download keys</button></div>
+    </div>
+    <div class="card">
+      <h2><span class="n">5</span>Get your links</h2>
+      <label for="nodeAddr">Paste NodeAddress from the stack Outputs</label>
+      <input id="nodeAddr" type="text" placeholder="https://3-91-20-14.sslip.io" spellcheck="false" autocomplete="off">
+      <button class="primary" id="awsLinks">Show my links</button>
+      <div class="warn" id="awsErr"></div>
+      <div id="awsFinal" hidden>
+        <label>Approval page — open on your iPhone, then Share → Add to Home Screen</label>
+        <div class="secret"><code id="awsApproval"></code></div>
+        <label>Wallet RPC URL — the page also shows it after activation</label>
+        <div class="secret"><code id="awsWallet"></code></div>
+        <div class="row"><button id="awsCopy">Copy links</button><button id="awsSave">Download links</button></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2><span class="n">6</span>On your iPhone</h2>
+      <ol>
+        <li>Open the approval page in Safari → <strong>Share → Add to Home Screen</strong> → open <strong>KaiSign</strong> from the Home Screen.</li>
+        <li class="payStep">Tap <strong>Pay in MetaMask app</strong> and confirm. Your node verifies the payment on-chain itself and unlocks.</li>
+        <li>Under <strong>Settings</strong>, tap <strong>Enable</strong> next to Phone notifications.</li>
+        <li>Copy the wallet RPC URL the page shows into your wallet's network settings.</li>
+        <li>Use your wallet as usual. Each transaction buzzes your phone — tap it, read, <strong>Approve &amp; send</strong>.</li>
+      </ol>
+    </div>
+  </div>
+
   <div id="out" hidden>
     <div class="card">
-      <h2><span class="n">4</span>Save your private links</h2>
+      <h2><span class="n">5</span>Save your private links</h2>
       <div class="muted">Generated in this browser. Store them like a password: the approval link controls your node.</div>
       <label>Approval page (open on your iPhone, add to Home Screen)</label>
       <div class="secret"><code id="approvalUrl"></code></div>
@@ -105,7 +168,7 @@
     </div>
 
     <div class="card">
-      <h2><span class="n">5</span>Create the server</h2>
+      <h2><span class="n">6</span>Create the server</h2>
       <ol>
         <li>At any VPS provider (Hetzner, DigitalOcean, Vultr, Linode, AWS Lightsail …) create a server with <strong>Ubuntu 24.04 LTS</strong>, at least <strong>2 vCPU, 4 GB RAM, 40 GB disk</strong>.</li>
         <li>Find the field called <strong>User data</strong> / <strong>Cloud config</strong> / <strong>Cloud-init</strong> and paste the text below.</li>
@@ -116,10 +179,10 @@
     </div>
 
     <div class="card">
-      <h2><span class="n">6</span>Activate and connect (on your iPhone)</h2>
+      <h2><span class="n">7</span>Activate and connect (on your iPhone)</h2>
       <ol>
         <li>With Tailscale on, open your <strong>approval page</strong>.</li>
-        <li id="payStep">Tap <strong>Pay in MetaMask app</strong> (or another wallet) and confirm. Your node spots the payment on-chain by itself and unlocks — no account, no card.</li>
+        <li class="payStep">Tap <strong>Pay in MetaMask app</strong> (or another wallet) and confirm. Your node spots the payment on-chain by itself and unlocks — no account, no card.</li>
         <li>The page then shows <strong>Connect your wallet</strong>: copy the RPC URL into your wallet's network settings.</li>
         <li>Send transactions as usual. Each one appears on the approval page — tap <strong>Approve &amp; send</strong>.</li>
       </ol>
@@ -135,6 +198,10 @@ const FEE_AMOUNT = '10';
 // Token per network; null = USDC default built into the node (mainnet, Sepolia).
 const FEE_TOKENS = { mainnet: null, sepolia: null, gnosis: undefined, hoodi: undefined };
 const REPO = 'https://github.com/Kai-Sign/MCP.git';
+// Public S3 URL of deploy/aws/kaisign-node.yaml (see docs/AWS_LAUNCH_STACK.md). Empty = AWS option hidden.
+const AWS_TEMPLATE_URL = '';
+// Gateway image the stack runs; pin the digest published by .github/workflows/gateway-image.yml.
+const AWS_GATEWAY_IMAGE = '';
 // ────────────────────────────────────────────────────────────────────────────
 
 const CHECKPOINTS = {
@@ -162,7 +229,17 @@ function syncNetwork() {
   $('feeNote').textContent = fee
     ? 'Paid once from your own wallet after the server starts (plus a few unique cents that identify your node). Your node checks the payment on-chain through its own light client — no payment processor, no sign-up.'
     : 'No activation fee is configured for this network.';
-  $('payStep').hidden = !fee;
+  for (const el of document.querySelectorAll('.payStep')) el.hidden = !fee;
+  syncHost();
+}
+
+const hostChoice = () => document.querySelector('input[name=host]:checked').value;
+function syncHost() {
+  const aws = hostChoice() === 'aws';
+  $('tsCard').hidden = aws;
+  $('awsRegionRow').hidden = !aws;
+  $('actN').textContent = aws ? '3' : '4';
+  $('out').hidden = true; $('awsOut').hidden = true;
 }
 
 function secret() {
@@ -176,8 +253,51 @@ const envLine = (k, v) => {
   return k + '=' + v;
 };
 
+function buildAws() {
+  if (!AWS_TEMPLATE_URL) throw new Error('The AWS template is not published yet. Choose "Any VPS" or ask the operator.');
+  const network = $('network').value;
+  const checkpoint = $('checkpoint').value.trim();
+  if (!/^https:\/\/[^\s]+$/.test(checkpoint)) throw new Error('Checkpoint provider must be an https:// URL.');
+  const rpcToken = secret(), approvalKey = secret();
+  const fee = feeFor(network);
+  const params = {
+    Network: network,
+    CheckpointUrl: checkpoint === CHECKPOINTS[network] ? '' : checkpoint,
+    VerifiedRegistry: $('registry').checked && network !== 'sepolia' ? 'true' : 'false',
+    RpcToken: rpcToken,
+    ApprovalKey: approvalKey,
+    ApprovalTimeoutSeconds: $('timeoutSel').value,
+    AutoApprove: $('auto').checked ? 'safe' : 'none',
+    FeeRecipient: fee ? fee.recipient : '',
+    FeeAmount: fee ? fee.amount : '10',
+    FeeToken: fee && fee.token ? fee.token : ''
+  };
+  if (AWS_GATEWAY_IMAGE) params.GatewayImage = AWS_GATEWAY_IMAGE;
+  const region = $('region').value;
+  const q = new URLSearchParams({ templateURL: AWS_TEMPLATE_URL, stackName: 'kaisign-node' });
+  for (const [k, v] of Object.entries(params)) q.set('param_' + k, v);
+  $('awsLaunch').href = 'https://' + region + '.console.aws.amazon.com/cloudformation/home?region=' + region + '#/stacks/quickcreate?' + q.toString();
+  window._aws = { rpcToken, approvalKey, network, region };
+  $('awsKeys').textContent = 'Approval key: ' + approvalKey + '\nWallet RPC token: ' + rpcToken;
+  $('awsFinal').hidden = true; $('nodeAddr').value = '';
+  $('awsOut').hidden = false;
+  $('awsOut').scrollIntoView({ behavior: 'smooth' });
+}
+
+function awsLinks() {
+  $('awsErr').textContent = '';
+  const addr = $('nodeAddr').value.trim().replace(/\/+$/, '');
+  if (!/^https:\/\/[a-z0-9.-]+$/i.test(addr)) { $('awsErr').textContent = 'Paste the NodeAddress output, e.g. https://3-91-20-14.sslip.io'; return; }
+  const a = window._aws;
+  const approval = addr + '/a/' + a.approvalKey + '/', walletUrl = addr + '/rpc/' + a.rpcToken;
+  $('awsApproval').textContent = approval; $('awsWallet').textContent = walletUrl;
+  window._links = 'KaiSign node (' + a.network + ', AWS ' + a.region + ')\n\nApproval page:\n' + approval + '\n\nWallet RPC URL:\n' + walletUrl + '\n';
+  $('awsFinal').hidden = false;
+}
+
 function build() {
   $('err').textContent = '';
+  if (hostChoice() === 'aws') return buildAws();
   const network = $('network').value;
   const checkpoint = $('checkpoint').value.trim();
   const tskey = $('tskey').value.trim();
@@ -204,7 +324,8 @@ function build() {
     envLine('KAISIGN_RPC_TOKEN', rpcToken),
     envLine('KAISIGN_APPROVAL_KEY', approvalKey),
     envLine('KAISIGN_PUBLIC_URL', tailnet ? base : ''),
-    envLine('KAISIGN_AUTO_APPROVE', $('auto').checked ? 'safe' : 'none')
+    envLine('KAISIGN_AUTO_APPROVE', $('auto').checked ? 'safe' : 'none'),
+    envLine('KAISIGN_APPROVAL_TIMEOUT_SECONDS', $('timeoutSel').value)
   ];
   const fee = feeFor(network);
   if (fee) {
@@ -261,6 +382,12 @@ async function copy(text, btn) {
 }
 
 $('network').addEventListener('change', syncNetwork);
+for (const r of document.querySelectorAll('input[name=host]')) r.addEventListener('change', syncHost);
+$('awsLinks').addEventListener('click', awsLinks);
+$('awsCopy').addEventListener('click', e => copy(window._links, e.target));
+$('awsSave').addEventListener('click', () => download('kaisign-links.txt', window._links));
+$('saveAwsKeys').addEventListener('click', () => download('kaisign-keys.txt', $('awsKeys').textContent + '\n\nAfter the stack is created, your links are:\n<NodeAddress>/a/<approval key>/\n<NodeAddress>/rpc/<wallet RPC token>\n'));
+if (!AWS_TEMPLATE_URL) { document.querySelector('input[value=vps]').checked = true; document.querySelector('input[value=aws]').disabled = true; document.querySelector('input[value=aws]').parentElement.title = 'Not published yet'; }
 $('go').addEventListener('click', () => { try { build(); } catch (e) { $('err').textContent = e.message; } });
 $('copyCi').addEventListener('click', e => copy($('cloudinit').value, e.target));
 $('saveCi').addEventListener('click', () => download('kaisign-cloud-init.yaml', $('cloudinit').value));

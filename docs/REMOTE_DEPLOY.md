@@ -29,7 +29,19 @@ What you still trust, and should choose deliberately:
 - **Tailscale's coordination server**: it sees device metadata, but traffic is end-to-end WireGuard. Self-host [Headscale](https://headscale.net) to remove it.
 - **The code version you deploy**: pin a commit you have reviewed.
 
-## Deploy in 4 steps
+## Two ways to deploy
+
+| | **AWS — one click** ([operator guide](AWS_LAUNCH_STACK.md)) | **Any VPS — paste** (below) |
+|---|---|---|
+| User does | Wizard → *Launch on AWS* → tick IAM → *Create stack* → paste `NodeAddress` back into the wizard | Wizard → paste cloud-init into the provider's *User data* |
+| Servers to manage | None (Fargate) | None after boot, but it is a VM |
+| Address | Static IP + HTTPS (`<ip>.sslip.io` or your domain) | Private Tailscale name |
+| On the phone | Nothing to install | Tailscale app |
+| Cost | Higher (Fargate, load balancer, IPv4) | Lowest |
+
+Both run in the user's own account, with secrets generated in their browser and the same approval page, notifications and activation fee.
+
+## Deploy on a VPS in 4 steps
 
 1. **Tailscale.** Install the app on your iPhone. In the admin console, under DNS, enable *MagicDNS* and *HTTPS certificates*. Then go to Settings → Keys and generate a one-off auth key.
 2. **Wizard.** Open `deploy/wizard.html`. It works offline, as a local file or from any static host. Pick the network, paste the Tailscale key and tap *Generate*. Save the two private links it shows.
@@ -68,6 +80,11 @@ Both KaiSign secrets are 256-bit random values, compared in constant time. Wrong
 | `KAISIGN_AUTO_APPROVE=safe` | Relay SAFE verdicts (fully decoded, registry-attested, hash-bound) without a tap |
 | `COMPOSE_PROFILES=verified-registry` + `LIGHT_CLIENT_RPC_URL=11155111=http://light-client-sepolia:8545` | Run a second light client on Sepolia so registry attestations are verified too, not just your wallet's chain. The wizard enables this by default when your network isn't Sepolia. |
 | `LC_IMAGE` | Light-client image (default `nethermindeth/nethermind:light-client-1.0.1`) |
+
+## Notifications and the approval time limit
+
+- **Notifications.** Open the approval page from the iPhone Home Screen, then go to *Settings → Phone notifications → Enable*. Your node generates its own Web Push keys and sends end-to-end-encrypted pushes straight to Apple. Each notification reads e.g. *"SAFE · Approve transaction?" / "Transfer 1.00 USDC to 0x2222…"*; tap it to open the clear-sign card. It clears itself once you approve or reject anywhere.
+- **Time limit.** The default is **3 minutes**, enough to unlock the phone and read the card. Change it under *Settings → Approval time limit* (1–30 min; it survives restarts), at deploy time (`KAISIGN_APPROVAL_TIMEOUT_SECONDS`, the wizard's selector, or the AWS `ApprovalTimeoutSeconds` parameter), or per transaction with **+1 min**. When it runs out the wallet gets a normal "rejected", and nothing is broadcast.
 
 ## Operating it
 

@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Remote node deployment** (`deploy/`) — compose stack (Nethermind light client + KaiSign gateway + Tailscale HTTPS, only P2P ports public), gateway image built on the user's server from a pinned commit, and `deploy/wizard.html`, an offline page that generates secrets in the browser and outputs cloud-init for any VPS provider.
 - **Gateway remote mode** — `KAISIGN_RPC_TOKEN` (wallet URL `/rpc/<token>`, can only queue) and `KAISIGN_APPROVAL_KEY` (owner page `/a/<key>/`), constant-time checked; `/healthz` for container health.
 - **On-chain activation fee** — optional `KAISIGN_FEE_RECIPIENT`/`KAISIGN_FEE_AMOUNT`: the node asks for a unique USDC amount, finds the Transfer log through its own light client, and opens the RPC. The approval page pays with one tap (MetaMask universal link, EIP-681 link, in-browser wallet, or QR).
+- **Web Push notifications** — the node generates its own VAPID keys and pushes end-to-end-encrypted alerts straight to the browser vendor (Apple/Google/Mozilla) when a transaction waits; the alert clears once decided. The approval page is an installable Home Screen app (manifest, icons, service worker) for iOS 16.4+ push.
+- **Adjustable approval time limit** — default 3 minutes (was 5), range 30 s–30 min; set via env/wizard/AWS parameter, changed live on the page (persisted), and extended per transaction with **+1 min**.
+- **AWS one-click deploy** — `deploy/aws/kaisign-node.yaml` (Fargate + NLB/Elastic IP + Caddy HTTPS + EFS + Secrets Manager, no NAT) launched from the wizard via a CloudFormation quick-create link with secrets in the URL fragment; `.github/workflows/gateway-image.yml` publishes the gateway image with SBOM and SLSA provenance; operator guide `docs/AWS_LAUNCH_STACK.md` including the acceptance test.
 
 ## [1.0.0] - 2024-12-01
 

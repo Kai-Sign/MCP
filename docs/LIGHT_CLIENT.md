@@ -42,7 +42,7 @@ npm run start:wallet-rpc -- --open             # also opens the approvals page
 npm run start:wallet-rpc -- --auto-approve safe  # SAFE verdicts go through without a click
 ```
 
-Options (each has an env var): `--upstream` (`KAISIGN_WALLET_RPC_UPSTREAM`), `--port` (`KAISIGN_WALLET_RPC_PORT`), `--auto-approve none|safe` (`KAISIGN_AUTO_APPROVE`), `--timeout <seconds>` (`KAISIGN_APPROVAL_TIMEOUT_SECONDS`, default 300), `--no-rewrite-tags`.
+Options (each has an env var): `--upstream` (`KAISIGN_WALLET_RPC_UPSTREAM`), `--port` (`KAISIGN_WALLET_RPC_PORT`), `--auto-approve none|safe` (`KAISIGN_AUTO_APPROVE`), `--timeout <seconds>` (`KAISIGN_APPROVAL_TIMEOUT_SECONDS`, default 180, range 30–1800; also adjustable live on the approvals page, and each waiting transaction has a **+1 min** button), `KAISIGN_PUSH=off`, `--no-rewrite-tags`.
 
 ## 3. Point your wallet at it
 
@@ -54,6 +54,8 @@ Use the chain ID the light client serves: `1` mainnet, `11155111` Sepolia, `5600
 **Scripts** (ethers / viem / Foundry): use `http://127.0.0.1:8546` as the RPC URL; `cast send --rpc-url http://127.0.0.1:8546 …` works as-is.
 
 ## 4. Approve — the easy part
+
+**Get notified:** on the approvals page, under *Settings → Phone notifications*, tap **Enable**. Each waiting transaction then raises a Web Push notification ("SAFE · Approve transaction?" with the decoded intent) sent by your own node, end-to-end encrypted. The notification disappears once you decide anywhere. On iPhone this needs an `https://` page added to the Home Screen (iOS 16.4+); see [REMOTE_DEPLOY.md](REMOTE_DEPLOY.md).
 
 When the wallet sends a transaction, the gateway decodes it and waits. Approve in whichever place is closest:
 

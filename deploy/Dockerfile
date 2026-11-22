@@ -21,6 +21,7 @@ COPY --from=build /app/dist ./dist
 COPY package.json ./
 COPY metadata ./metadata
 COPY registry ./registry
+COPY assets ./assets
 RUN install -d -o node -g node -m 700 /data
 USER node
 VOLUME /data
