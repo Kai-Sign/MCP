@@ -1,0 +1,32 @@
+# KaiSign shared RPC on Oasis ROFL (TDX container). TLS is terminated inside the enclave by
+# the ROFL proxy, so neither the provider nor KaiSign's operator can read requests.
+services:
+  kaisign:
+    # Pinned by digest: the enclave identity covers this file, so the image cannot be swapped.
+    image: ghcr.io/kai-sign/kaisign-gateway@sha256:IMAGE_DIGEST_PLACEHOLDER
+    platform: linux/amd64
+    restart: always
+    ports:
+      - "8546:8546"
+    environment:
+      - KAISIGN_SHARED=1
+      - KAISIGN_WALLET_RPC_HOST=0.0.0.0
+      - KAISIGN_WALLET_RPC_PORT=8546
+      - KAISIGN_DATA_DIR=/data
+      - KAISIGN_CHAIN_ID=1
+      - KAISIGN_APPROVAL_TIMEOUT_SECONDS=180
+      - KAISIGN_BETA_NOTICE=Shared beta running in a TEE on Oasis testnet (ROFL). It may reset or go offline at any time, so keep a backup RPC in your wallet.
+      # Optional ROFL secret (`oasis rofl secret set KAISIGN_WALLET_RPC_UPSTREAM -`): your RPC
+      # provider URL. Empty = chain 1's built-in public RPC.
+      - KAISIGN_WALLET_RPC_UPSTREAM=${KAISIGN_WALLET_RPC_UPSTREAM}
+    volumes:
+      - kaisign-data:/data
+    annotations:
+      # A wallet's eth_sendRawTransaction stays open while the user decides (180 s by default,
+      # up to 30 min). The proxy's defaults (30 s idle / 45 s total) would cut it off.
+      # The provider may cap these; the lower value wins.
+      net.oasis.proxy.ports.8546.timeout_rw: 1900
+      net.oasis.proxy.ports.8546.timeout_connection: 1900
+
+volumes:
+  kaisign-data:

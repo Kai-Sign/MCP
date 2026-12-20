@@ -1,4 +1,5 @@
-# Publishes the KaiSign gateway image used by the AWS Fargate stack (deploy/aws/kaisign-node.yaml).
+# Publishes the KaiSign gateway image used by the AWS Fargate stack (deploy/aws/kaisign-node.yaml)
+# and the Oasis ROFL beta (deploy/rofl/compose.yaml).
 # Multi-arch, with SBOM and a signed SLSA build-provenance attestation so users can verify the
 # image was built from this repository: `gh attestation verify oci://<image>@<digest> -R Kai-Sign/MCP`
 name: gateway-image
@@ -21,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Test before publishing
-        run: npm ci && npx tsc && npx vitest run tests/wallet-rpc.test.ts tests/remote-activation.test.ts tests/push-timeout.test.ts
+        run: npm ci && npx tsc && npx vitest run tests/wallet-rpc.test.ts tests/remote-activation.test.ts tests/push-timeout.test.ts tests/shared-hub.test.ts
 
       - name: Image name (GHCR needs lowercase)
         id: name

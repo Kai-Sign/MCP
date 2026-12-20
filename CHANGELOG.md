@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Shared endpoint beta** (`KAISIGN_SHARED=1`, `src/shared-hub.ts`, `docs/OASIS_ROFL_BETA.md`):
+  - **One public URL with a private channel per user.** The browser makes a 256-bit key and opens the approval page `/a/<key>/`. The wallet RPC is `/rpc/<sha256 channel>`. No accounts, and a leaked wallet URL cannot approve.
+  - **No IP retention.** Client addresses are never read (a test enforces this). Rate limits are per channel and global. Logs are aggregate counts only. Channels stay in memory; only push subscriptions the owner enabled are stored, under hashed names with one shared VAPID key.
+  - **Abuse limits.** Waiting approvals are capped per channel, plus caps on channel capacity and on new channels per minute.
+  - **AI is opt-in** on the shared endpoint (`KAISIGN_SHARED_AI=on`).
+  - **BETA banner** on the start page and the approval page (`KAISIGN_BETA_NOTICE`); single-owner deployments can set it too.
+  - **Oasis ROFL testnet packaging** (`deploy/rofl/`): the TDX container manifest, compose with the ROFL proxy (TLS terminated in the enclave, approval-length timeouts), and `deploy-testnet.sh`.
 - **Three-level clear-signing rendering** (`docs/RENDERING_LEVELS.md`):
   - **Level 1:** Ethereum Foundation ERC-7730 registry (index lookup, ABI built from v2 signature keys, `$ref`/`includes` resolved), then Sourcify-verified ABI with NatSpec intents. Both render as REVIEW. Functions whose display would hide an embedded call are skipped.
   - **Level 2:** KaiSign registry. An on-chain attested file still wins over Level 1. Contracts count as attested only when the attested file rendered them.

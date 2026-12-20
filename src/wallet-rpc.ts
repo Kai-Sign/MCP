@@ -30,7 +30,7 @@ import { aiExplainer } from './services/ai-explainer.js';
 import { RPC_URLS } from './config/constants.js';
 import { lightClients, parseLightClientConfig } from './services/light-client.js';
 import { ActivationManager, feeConfigFromEnv } from './services/activation.js';
-import { PushNotifier, SERVICE_WORKER_JS } from './services/push.js';
+import { PushNotifier, SERVICE_WORKER_JS, loadOrCreateVapidKeys } from './services/push.js';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,7 +96,29 @@ export interface WalletRpcOptions {
   push?: PushNotifier;
   /** Persist owner settings (approval timeout) across restarts */
   settingsFile?: string;
+  /** Most transactions that may wait for approval at once (shared endpoint: per channel) */
+  maxPending?: number;
+  /** Shown as a banner on the approval page (e.g. a beta / shared-endpoint notice) */
+  notice?: string;
 }
+
+/** How a request reached a gateway: its own server, or a shared hub that mounts many. */
+export interface MountContext {
+  /** Owner secret the approval page must send back in X-KaiSign-Token */
+  ownerKey: string;
+  /** Path prefix of the approval page ('' locally, '/a/<key>' remotely) */
+  base: string;
+  /** Wallet RPC path shown on the approval page */
+  rpcPath: string;
+  origin?: string;
+  /** The Origin header is this site itself (the approval page) */
+  selfOrigin: boolean;
+}
+
+export type RouteTarget = { kind: 'rpc' } | { kind: 'ui'; sub: string };
+
+/** JSON-RPC error when a channel already has too many approvals waiting. */
+export const TOO_MANY_PENDING = -32005;
 
 /** Approval timeout bounds (seconds). The default leaves time to unlock the phone and read. */
 export const DEFAULT_APPROVAL_TIMEOUT_SECONDS = 180;
@@ -268,8 +290,8 @@ interface Waiter {
 export class WalletRpcGateway {
   readonly token: string;
   readonly server: Server;
-  private readonly options: Required<Omit<WalletRpcOptions, 'onPending' | 'token' | 'host' | 'port' | 'remote' | 'activation' | 'push' | 'settingsFile' | 'approvalTimeoutMs'>>
-    & Pick<WalletRpcOptions, 'onPending' | 'remote' | 'activation' | 'push' | 'settingsFile'>;
+  private readonly options: Required<Omit<WalletRpcOptions, 'onPending' | 'token' | 'host' | 'port' | 'remote' | 'activation' | 'push' | 'settingsFile' | 'approvalTimeoutMs' | 'notice'>>
+    & Pick<WalletRpcOptions, 'onPending' | 'remote' | 'activation' | 'push' | 'settingsFile' | 'notice'>;
   /** Live approval timeout; changeable from the owner page */
   private approvalTimeoutMs: number;
   private readonly timers = new Map<string, NodeJS.Timeout>();
@@ -295,6 +317,8 @@ export class WalletRpcGateway {
       activation: options.activation,
       push: options.push,
       settingsFile: options.settingsFile,
+      maxPending: options.maxPending ?? Number.POSITIVE_INFINITY,
+      notice: options.notice,
       upstream: options.upstream,
       upstreamKind: options.upstreamKind ?? 'rpc',
       autoApprove: options.autoApprove ?? 'none',
@@ -498,6 +522,10 @@ export class WalletRpcGateway {
       return rpcError(request.id, -32000, `transaction is for chain ${tx.chainId} but this RPC serves chain ${chainId}`);
     }
 
+    if (this.waiters.size >= this.options.maxPending) {
+      return rpcError(request.id, TOO_MANY_PENDING, `KaiSign: ${this.waiters.size} transactions are already waiting for approval; decide those first`);
+    }
+
     const approval: Approval = {
       id: String(this.nextId++),
       createdAt: Date.now(),
@@ -642,6 +670,21 @@ export class WalletRpcGateway {
       return;
     }
 
+    await this.dispatch(req, res, target, {
+      ownerKey: this.token,
+      base: this.uiBase(),
+      rpcPath: this.options.remote ? `/rpc/${this.options.remote.rpcToken}` : '/',
+      origin,
+      selfOrigin
+    });
+  }
+
+  /**
+   * Serve a request whose path secret was already checked by the caller (this gateway's own
+   * server, or a shared hub that mounts one gateway per private channel).
+   */
+  async dispatch(req: IncomingMessage, res: ServerResponse, target: RouteTarget, ctx: MountContext): Promise<void> {
+    const { origin, selfOrigin } = ctx;
     if (target.kind === 'rpc') {
       if (req.method !== 'POST') {
         res.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain' }).end('JSON-RPC needs POST');
@@ -653,16 +696,16 @@ export class WalletRpcGateway {
 
     const sub = target.sub;
     if (req.method === 'GET' && sub === '/') {
-      this.sendPage(res);
+      this.sendPage(res, ctx);
       return;
     }
 
     // Home Screen app files. Browsers fetch these without the token header; in remote mode
     // the path secret already gates them, and none of them contain private data.
-    if (req.method === 'GET' && this.sendAppFile(sub, res)) return;
+    if (req.method === 'GET' && this.sendAppFile(sub, res, ctx.base)) return;
 
     // Owner API: the approval page only, never wallet extensions or websites.
-    const ownerRequest = (!origin || selfOrigin) && secretEquals(String(req.headers['x-kaisign-token'] ?? ''), this.token);
+    const ownerRequest = (!origin || selfOrigin) && secretEquals(String(req.headers['x-kaisign-token'] ?? ''), ctx.ownerKey);
 
     if (req.method === 'GET' && sub === '/activation/qr.svg') {
       // <img> requests cannot carry the token header; in remote mode the path secret already
@@ -683,7 +726,7 @@ export class WalletRpcGateway {
     }
 
     if (req.method === 'GET' && sub === '/status') {
-      await this.sendStatus(req, res);
+      await this.sendStatus(req, res, ctx.rpcPath);
       return;
     }
     if (req.method === 'GET' && sub === '/activation') {
@@ -791,7 +834,7 @@ export class WalletRpcGateway {
     else this.sendJson(req, res, 200, response);
   }
 
-  private async sendStatus(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async sendStatus(req: IncomingMessage, res: ServerResponse, rpcPath: string): Promise<void> {
     let lightClient: unknown = null;
     if (this.options.upstreamKind === 'light-client') {
       try {
@@ -812,7 +855,7 @@ export class WalletRpcGateway {
       chainId,
       autoApprove: this.options.autoApprove,
       pending: this.list().pending.length,
-      walletRpcPath: this.options.remote ? `/rpc/${this.options.remote.rpcToken}` : '/',
+      walletRpcPath: rpcPath,
       activation: this.options.activation?.status() ?? { required: false, active: true },
       lightClient
     });
@@ -824,8 +867,7 @@ export class WalletRpcGateway {
     return JSON.parse(text || 'null');
   }
 
-  private sendAppFile(sub: string, res: ServerResponse): boolean {
-    const base = this.uiBase();
+  private sendAppFile(sub: string, res: ServerResponse, base: string): boolean {
     if (sub === '/sw.js') {
       res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' }).end(SERVICE_WORKER_JS);
       return true;
@@ -859,7 +901,7 @@ export class WalletRpcGateway {
     return false;
   }
 
-  private sendPage(res: ServerResponse): void {
+  private sendPage(res: ServerResponse, ctx: MountContext): void {
     const nonce = randomBytes(16).toString('base64');
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',
@@ -869,13 +911,17 @@ export class WalletRpcGateway {
       'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src 'self'; worker-src 'self'; manifest-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
       'Referrer-Policy': 'no-referrer'
     });
-    res.end(approvalPage(nonce, this.token, this.uiBase()));
+    res.end(approvalPage(nonce, ctx.ownerKey, ctx.base, this.options.notice));
   }
 }
 
 // ─── Approval page ──────────────────────────────────────────────────────────
 
-function approvalPage(nonce: string, token: string, base: string): string {
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+}
+
+function approvalPage(nonce: string, token: string, base: string, notice?: string): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -951,10 +997,13 @@ function approvalPage(nonce: string, token: string, base: string): string {
   .translate input, .translate textarea { width:100%; font:13px ui-monospace,Menlo,monospace; padding:8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); }
   .translate textarea { min-height:90px; }
   .translate .grid { display:grid; grid-template-columns:1fr 1fr; gap:0 10px; }
+  .beta { border:1.5px solid var(--review); color:var(--text); background:var(--card); border-radius:10px; padding:10px 12px; margin:0 0 14px; font-size:13px; overflow-wrap:anywhere; }
+  .beta strong { color:var(--review); letter-spacing:.04em; }
 </style>
 </head>
 <body>
 <main>
+  ${notice ? `<div class="beta" role="note"><strong>BETA</strong> · ${escapeHtml(notice)}</div>` : ''}
   <h1>KaiSign approvals</h1>
   <div class="muted" id="conn">Connecting…</div>
   <div id="activation"></div>
@@ -1153,7 +1202,9 @@ function renderWallet(status) {
   walletShown = true;
   const c = $('div', 'card wallet');
   c.append($('h2', '', 'Connect your wallet'));
-  c.append($('div', 'muted', 'In your wallet, edit the network with chain ID ' + status.chainId + ' and set its RPC URL to:'));
+  c.append($('div', 'muted', status.chainId == null
+    ? 'The upstream RPC is not reachable yet. Once it is, edit your wallet network and set its RPC URL to:'
+    : 'In your wallet, edit the network with chain ID ' + status.chainId + ' and set its RPC URL to:'));
   c.append(copyRow(location.origin + status.walletRpcPath));
   c.append($('div', 'muted', 'Keep this URL private. It can queue transactions, but only this page can approve them.'));
   document.getElementById('wallet').replaceChildren(c);
@@ -1171,7 +1222,7 @@ async function refresh() {
       const lc = status.lightClient || {};
       const fresh = lc.latest && typeof lc.latest.fresh === 'boolean' ? (lc.latest.fresh ? 'fresh head' : 'STALE head') : (lc.startupStage || lc.error || 'unknown');
       const up = status.upstreamKind === 'light-client' ? 'light client: ' + fresh : 'upstream RPC: ' + status.upstream;
-      document.getElementById('conn').textContent = 'Node: ' + location.host + ' · chain ' + status.chainId + ' · ' + up + ' · auto-approve: ' + status.autoApprove;
+      document.getElementById('conn').textContent = 'Node: ' + location.host + ' · ' + (status.chainId == null ? 'upstream not reachable yet' : 'chain ' + status.chainId) + ' · ' + up + ' · auto-approve: ' + status.autoApprove;
     }
     const key = JSON.stringify(list.pending.map(a => [a.id, a.expiresAt, a.clearSign.aiStatus]));
     if (key !== shown) {
@@ -1292,7 +1343,14 @@ function usage(): string {
     '  KAISIGN_DATA_DIR                          activation state (default ./.kaisign)',
     '  KAISIGN_FEE_RECIPIENT, KAISIGN_FEE_AMOUNT optional one-time activation fee (USDC by default)',
     '  KAISIGN_PUSH=off                          disable Web Push notifications',
-    '  KAISIGN_APPROVAL_TIMEOUT_SECONDS          default 180 (30-1800); also adjustable on the approvals page'
+    '  KAISIGN_APPROVAL_TIMEOUT_SECONDS          default 180 (30-1800); also adjustable on the approvals page',
+    '',
+    'Shared mode (one public URL, a private channel per user, see docs/OASIS_ROFL_BETA.md):',
+    '  KAISIGN_SHARED=1 (or --shared)            users create channels on the start page; no accounts',
+    '  KAISIGN_BETA_NOTICE                       banner text on every page',
+    '  KAISIGN_SHARED_AI=on                      allow in-app AI (off by default: it sees tx data)',
+    '  KAISIGN_SHARED_RATE / _BURST              per-channel RPC requests per second / burst (20 / 200)',
+    '  KAISIGN_SHARED_MAX_CHANNELS, KAISIGN_SHARED_NEW_PER_MINUTE   capacity limits (5000 / 300)'
   ].join('\n');
 }
 
@@ -1358,6 +1416,11 @@ async function main(): Promise<void> {
   const host = String(flags.host ?? process.env.KAISIGN_WALLET_RPC_HOST ?? '127.0.0.1');
   const autoApprove = String(flags['auto-approve'] ?? process.env.KAISIGN_AUTO_APPROVE ?? 'none') === 'safe' ? 'safe' : 'none';
   const timeoutSeconds = clampTimeoutSeconds(Number(flags.timeout ?? process.env.KAISIGN_APPROVAL_TIMEOUT_SECONDS ?? DEFAULT_APPROVAL_TIMEOUT_SECONDS));
+
+  if (flags.shared || /^(1|true|on|yes)$/i.test(process.env.KAISIGN_SHARED ?? '')) {
+    await runShared({ upstream, upstreamKind, port, host, timeoutSeconds });
+    return;
+  }
 
   const rpcToken = urlSafeSecret(process.env.KAISIGN_RPC_TOKEN);
   const approvalKey = urlSafeSecret(process.env.KAISIGN_APPROVAL_KEY);
@@ -1465,6 +1528,46 @@ async function main(): Promise<void> {
   }
 
   const shutdown = () => { void gateway.close().then(() => process.exit(0)); };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+/** Shared endpoint: one public URL, a private channel per user (see src/shared-hub.ts). */
+async function runShared(cfg: { upstream: string; upstreamKind: 'light-client' | 'rpc'; port: number; host: string; timeoutSeconds: number }): Promise<void> {
+  // The AI sees transaction data: on a shared endpoint it is opt-in (KAISIGN_SHARED_AI=on).
+  if (!/^(1|true|on|yes)$/i.test(process.env.KAISIGN_SHARED_AI ?? '')) process.env.KAISIGN_AI = 'off';
+  const { SharedRpcHub } = await import('./shared-hub.js');
+  const dataDir = writableDataDir(process.env.KAISIGN_DATA_DIR ?? '.kaisign');
+  const pushOn = !/^(0|false|off|no)$/i.test(process.env.KAISIGN_PUSH ?? '');
+  const notice = process.env.KAISIGN_BETA_NOTICE?.trim()
+    || 'Shared endpoint, may reset or go offline at any time. Keep a backup RPC in your wallet.';
+  const hub = new SharedRpcHub({
+    upstream: cfg.upstream,
+    upstreamKind: cfg.upstreamKind,
+    approvalTimeoutMs: cfg.timeoutSeconds * 1000,
+    notice,
+    push: pushOn ? { dir: join(dataDir, 'channels'), keys: loadOrCreateVapidKeys(join(dataDir, 'vapid.json')) } : undefined,
+    maxChannels: Number(process.env.KAISIGN_SHARED_MAX_CHANNELS ?? 5000),
+    newChannelsPerMinute: Number(process.env.KAISIGN_SHARED_NEW_PER_MINUTE ?? 300),
+    rate: {
+      perSecond: Number(process.env.KAISIGN_SHARED_RATE ?? 20),
+      burst: Number(process.env.KAISIGN_SHARED_BURST ?? 200)
+    }
+  });
+  if (cfg.upstreamKind === 'light-client') lightClients.add({ url: cfg.upstream });
+  const { port } = await hub.listen(cfg.port, cfg.host);
+  console.error([
+    'KaiSign shared RPC is running',
+    `  Listening      : ${cfg.host}:${port} (one private channel per user, no accounts)`,
+    `  Start page     : ${process.env.KAISIGN_PUBLIC_URL ? process.env.KAISIGN_PUBLIC_URL.replace(/\/+$/, '') + '/' : '/'} (each user creates a channel there)`,
+    `  Upstream       : ${redactUrl(cfg.upstream)} (${cfg.upstreamKind === 'light-client' ? 'Nethermind light client' : 'RPC provider'})`,
+    `  Rendering      : Level 1 ${publicSourcesEnabled() ? 'EF registry + Sourcify' : 'off'} → Level 2 KaiSign registry → Level 3 ${aiExplainer.available ? `AI (${aiExplainer.model})` : 'copy-prompt'}`,
+    `  Timeout        : ${cfg.timeoutSeconds}s per approval`,
+    `  Notifications  : ${pushOn ? 'Web Push (per channel, opt-in on the approval page)' : 'off'}`,
+    `  Privacy        : client IPs are never read; logs are aggregate counts only`,
+    `  Notice         : ${notice}`
+  ].join('\n'));
+  const shutdown = () => { void hub.close().then(() => process.exit(0)); };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }

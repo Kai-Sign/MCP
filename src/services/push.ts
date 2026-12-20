@@ -50,6 +50,18 @@ export function isPushEndpoint(endpoint: string): boolean {
 
 const MAX_SUBSCRIPTIONS = 10;
 
+/** Load or create one VAPID key pair (shared endpoint: every channel signs with it). */
+export function loadOrCreateVapidKeys(file: string): { publicKey: string; privateKey: string } {
+  if (existsSync(file)) {
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as { publicKey?: string; privateKey?: string };
+    if (saved.publicKey && saved.privateKey) return { publicKey: saved.publicKey, privateKey: saved.privateKey };
+  }
+  const keys = webpush.generateVAPIDKeys();
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(keys, null, 2), { mode: 0o600 });
+  return keys;
+}
+
 export class PushNotifier {
   private state!: PushState;
 
@@ -58,12 +70,25 @@ export class PushNotifier {
     /** VAPID subject: an https: or mailto: contact. Apple rejects invalid subjects. */
     private readonly subject = process.env.KAISIGN_PUSH_SUBJECT || 'https://github.com/Kai-Sign/MCP',
     private readonly send: PushSender = (s, p, o) => webpush.sendNotification(s, p, o),
-    private readonly log: (message: string) => void = message => console.error(message)
+    private readonly log: (message: string) => void = message => console.error(message),
+    /**
+     * Shared-endpoint mode: one VAPID key pair for every channel. The file then holds this
+     * channel's subscriptions only and is written on the first subscribe, never before.
+     */
+    private readonly sharedKeys?: { publicKey: string; privateKey: string }
   ) {
     this.load();
   }
 
   private load(): void {
+    if (this.sharedKeys) {
+      let subscriptions: PushSubscription[] = [];
+      if (existsSync(this.file)) {
+        try { subscriptions = (JSON.parse(readFileSync(this.file, 'utf8')) as { subscriptions?: PushSubscription[] }).subscriptions ?? []; } catch { /* start empty */ }
+      }
+      this.state = { ...this.sharedKeys, subscriptions };
+      return;
+    }
     if (existsSync(this.file)) {
       this.state = JSON.parse(readFileSync(this.file, 'utf8')) as PushState;
       return;
@@ -75,7 +100,8 @@ export class PushNotifier {
 
   private save(): void {
     mkdirSync(dirname(this.file), { recursive: true });
-    writeFileSync(this.file, JSON.stringify(this.state, null, 2), { mode: 0o600 });
+    const body = this.sharedKeys ? { subscriptions: this.state.subscriptions } : this.state;
+    writeFileSync(this.file, JSON.stringify(body, null, 2), { mode: 0o600 });
   }
 
   get publicKey(): string {

@@ -105,6 +105,8 @@ Rendering happens in three levels ([docs/RENDERING_LEVELS.md](docs/RENDERING_LEV
 
 The page also has a **Check a transaction** box: paste `to` / `data` and see it rendered without sending anything.
 
+**Shared endpoint (beta).** One public URL for everyone: each person creates a private channel in the browser (no account), and the server never reads client IPs or logs transaction details. Runs in a TEE on Oasis ROFL testnet with TLS terminated in the enclave: [docs/OASIS_ROFL_BETA.md](docs/OASIS_ROFL_BETA.md). Locally: `KAISIGN_SHARED=1 node dist/wallet-rpc.js`.
+
 ## Wallets + Nethermind Light Client (one-click clear signing)
 
 Point any wallet at the **KaiSign Wallet RPC**. It sits in front of the [Nethermind light client](https://github.com/NethermindEth/nethermind/pull/14457) (verified P2P JSON-RPC on `:8545`), clear-signs every transaction the wallet sends, and relays it only after you click **Approve**.
