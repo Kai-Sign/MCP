@@ -3,6 +3,7 @@
  * Loads ERC-7730 metadata from local JSON files with caching.
  */
 
+import { verifiedRpcUrls } from './light-client.js';
 import {
   KAISIGN_METADATA_DIR,
   RPC_URLS,
@@ -47,6 +48,7 @@ export interface ContractMetadata {
     symbol?: string;
     decimals?: number;
     description?: string;
+    constants?: Record<string, unknown>;
   };
   display?: {
     formats?: Record<string, DisplayFormat>;
@@ -129,6 +131,7 @@ export interface TokenMetadata {
   decimals: number;
   name: string;
   address: string;
+  unitsResolved?: boolean;
 }
 
 type LocalMetadataEntry = {
@@ -328,7 +331,7 @@ export class MetadataService {
    * Make an eth_call via RPC
    */
   private async ethCall(to: string, data: string, chainId: number): Promise<string> {
-    const rpcUrls = RPC_URLS[chainId] ?? RPC_URLS[1];
+    const { urls: rpcUrls } = await verifiedRpcUrls(chainId, RPC_URLS[chainId] ?? RPC_URLS[1]);
 
     const response = await fetchWithTimeout(rpcUrls[0], {
       method: 'POST',
@@ -349,7 +352,7 @@ export class MetadataService {
    * Get eth_getStorageAt via RPC
    */
   private async ethGetStorageAt(address: string, slot: string, chainId: number): Promise<string> {
-    const rpcUrls = RPC_URLS[chainId] ?? RPC_URLS[1];
+    const { urls: rpcUrls } = await verifiedRpcUrls(chainId, RPC_URLS[chainId] ?? RPC_URLS[1]);
 
     const response = await fetchWithTimeout(rpcUrls[0], {
       method: 'POST',
@@ -518,7 +521,7 @@ export class MetadataService {
     }
 
     let symbol = '';
-    let decimals = 18;
+    let decimals: number | undefined;
     let name = 'Unknown Token';
 
     // Try API first
@@ -526,7 +529,7 @@ export class MetadataService {
       const metadata = await this.getContractMetadata(normalizedAddress, chainId);
       if (metadata) {
         symbol = metadata.metadata?.symbol ?? metadata.context?.contract?.symbol ?? '';
-        decimals = metadata.metadata?.decimals ?? metadata.context?.contract?.decimals ?? 0;
+        decimals = metadata.metadata?.decimals ?? metadata.context?.contract?.decimals;
         name = metadata.metadata?.name ?? metadata.context?.contract?.name ?? 'Unknown Token';
       }
     } catch {
@@ -534,31 +537,28 @@ export class MetadataService {
     }
 
     // Fetch from on-chain if needed
-    if (!decimals) {
+    if (decimals === undefined && RPC_URLS[chainId]) {
       try {
         const result = await this.ethCall(normalizedAddress, '0x313ce567', chainId);
         if (result && result !== '0x') {
           decimals = parseInt(result, 16);
         }
-      } catch {
-        decimals = 18;
-      }
+      } catch { /* Leave denomination unresolved. */ }
     }
 
-    if (!symbol) {
+    if (!symbol && RPC_URLS[chainId]) {
       try {
         const result = await this.ethCall(normalizedAddress, '0x95d89b41', chainId);
         if (result && result !== '0x' && result.length > 2) {
           symbol = this.decodeAbiString(result);
         }
-      } catch {
-        symbol = `${normalizedAddress.slice(0, 6)}...${normalizedAddress.slice(-4)}`;
-      }
+      } catch { /* Leave symbol unresolved. */ }
     }
 
     const tokenInfo: TokenMetadata = {
       symbol: symbol || 'TOKEN',
-      decimals: decimals || 18,
+      decimals: decimals ?? 18,
+      unitsResolved: Boolean(symbol && Number.isInteger(decimals) && decimals! >= 0 && decimals! <= 255),
       name,
       address: normalizedAddress
     };

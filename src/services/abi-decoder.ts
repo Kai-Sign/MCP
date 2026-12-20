@@ -3,7 +3,7 @@
  * Port of SimpleInterface from KaiSign-Extension decode.js
  */
 
-import { keccak256, toUtf8Bytes } from 'ethers';
+import { formatUnits, keccak256, toUtf8Bytes } from 'ethers';
 import { ABIEntry, ABIInput, FieldDefinition, CommandRegistry, TokenMetadata, RecursiveRule } from './metadata-service.js';
 import { metadataService } from './metadata-service.js';
 
@@ -29,6 +29,16 @@ export interface FormattedParam {
   rawValue: string;
   format: string;
   params?: Record<string, unknown>;
+}
+
+const NATIVE_SYMBOLS: Record<number, string> = {
+  1: 'ETH', 10: 'ETH', 56: 'BNB', 100: 'xDAI', 137: 'POL',
+  8453: 'ETH', 42161: 'ETH', 43114: 'AVAX', 11155111: 'ETH'
+};
+
+function displayUnits(value: string, decimals: number, symbol: string): string {
+  const formatted = formatUnits(value, decimals).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  return `${formatted} ${symbol}`;
 }
 
 export interface DecodedCommand {
@@ -479,7 +489,9 @@ async function applyFieldFormat(
   value: unknown,
   fieldSpec: FieldDefinition,
   allParams: Record<string, unknown>,
-  chainId: number
+  chainId: number,
+  envelope: { to: string; value?: string },
+  constants?: Record<string, unknown>
 ): Promise<string> {
   const format = fieldSpec.format;
   const params = fieldSpec.params ?? {};
@@ -487,6 +499,10 @@ async function applyFieldFormat(
   // amount format with explicit metadata params, e.g. { format: 'amount', params: { decimals: 6, symbol: 'USDC' } }
   if (format === 'amount') {
     const valueStr = extractValueString(value);
+    if (fieldSpec.path === '@.value') {
+      const symbol = NATIVE_SYMBOLS[chainId];
+      return symbol ? displayUnits(valueStr, 18, symbol) : `${valueStr} (raw units)`;
+    }
     const decimals = typeof params.decimals === 'number' ? params.decimals : Number(params.decimals ?? 0);
     if (!Number.isFinite(decimals) || decimals < 0) return valueStr;
     return formatTokenAmount(valueStr, decimals, '');
@@ -494,33 +510,26 @@ async function applyFieldFormat(
 
   // tokenAmount format where token metadata is resolved from another decoded address field
   if (format === 'tokenAmount') {
-    const tokenPath = params.tokenPath as string;
-    if (!tokenPath) return String(value);
-
-    const tokenAddress = resolveFieldPath(tokenPath, allParams) as string;
-
-    let decimals = 18;
-    let symbol = '';
-
-    if (tokenAddress && typeof tokenAddress === 'string' && tokenAddress.length >= 10) {
-      const normalizedAddr = tokenAddress.toLowerCase();
-      if (normalizedAddr === '0x0000000000000000000000000000000000000000' ||
-          normalizedAddr === '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee') {
-        decimals = 18;
-        symbol = 'ETH';
+    const valueStr = extractValueString(value);
+    const token = typeof params.token === 'string' ? params.token : undefined;
+    const path = typeof params.tokenPath === 'string' ? params.tokenPath : undefined;
+    const constant = token?.match(/^\$\.metadata\.constants\.([\w-]+)$/)?.[1];
+    const address = token !== undefined ? (constant ? constants?.[constant] : token)
+      : path?.startsWith('@.') ? (path === '@.to' ? envelope.to : undefined)
+      : path ? resolveFieldPath(path, allParams) : undefined;
+    if (typeof address !== 'string' || !/^0x[0-9a-f]{40}$/i.test(address)) return `${valueStr} (raw units)`;
+    try {
+      if (/^0x(?:0{40}|e{40})$/i.test(address)) {
+        const symbol = NATIVE_SYMBOLS[chainId];
+        if (symbol) return displayUnits(valueStr, 18, symbol);
       } else {
-        try {
-          const tokenInfo = await metadataService.getTokenMetadata(tokenAddress, chainId);
-          decimals = tokenInfo.decimals;
-          symbol = tokenInfo.symbol;
-        } catch {
-          symbol = `${tokenAddress.slice(0, 6)}...${tokenAddress.slice(-4)}`;
+        const { decimals, symbol, unitsResolved } = await metadataService.getTokenMetadata(address, chainId);
+        if (unitsResolved && symbol && Number.isInteger(decimals) && decimals >= 0 && decimals <= 255) {
+          return displayUnits(valueStr, decimals, symbol);
         }
       }
-    }
-
-    const valueStr = extractValueString(value);
-    return formatTokenAmount(valueStr, decimals, symbol);
+    } catch { /* Missing units must not become a guessed denomination. */ }
+    return `${valueStr} (raw units)`;
   }
 
   // ethAmount format
@@ -647,7 +656,8 @@ export class TransactionDecoder {
   async decodeCalldata(
     data: string,
     contractAddress: string,
-    chainId: number
+    chainId: number,
+    transactionValue?: string
   ): Promise<DecodedTransaction> {
     try {
       const selector = data.slice(0, 10);
@@ -741,6 +751,7 @@ export class TransactionDecoder {
       const params: Record<string, string> = {};
       const rawParams: Record<string, unknown> = {};
       const formatted: Record<string, FormattedParam> = {};
+      const envelope = { to: contractAddress, value: transactionValue };
 
       if (abiFunction) {
         const iface = new SimpleInterface([abiFunction]);
@@ -748,11 +759,14 @@ export class TransactionDecoder {
         const inputs = abiFunction.inputs ?? [];
 
         for (let i = 0; i < decodedData.length && i < inputs.length; i++) {
+          rawParams[inputs[i].name || `param${i}`] = decodedData[i];
+        }
+
+        for (let i = 0; i < decodedData.length && i < inputs.length; i++) {
           const input = inputs[i];
           const value = decodedData[i];
           const paramName = input.name || `param${i}`;
 
-          rawParams[paramName] = value;
 
           const fieldDef = fieldInfo[paramName];
           let rawValue = extractValueString(value);
@@ -760,7 +774,7 @@ export class TransactionDecoder {
 
           // Apply formatting
           if (fieldDef) {
-            displayValue = await applyFieldFormat(value, fieldDef, rawParams, chainId);
+            displayValue = await applyFieldFormat(value, fieldDef, rawParams, chainId, envelope, metadata.metadata?.constants);
           }
 
           params[paramName] = rawValue;
@@ -777,10 +791,12 @@ export class TransactionDecoder {
         // Resolve and format those explicit metadata paths so intents can interpolate them.
         for (const [fieldPath, fieldDef] of Object.entries(fieldInfo)) {
           if (rawParams[fieldPath] !== undefined || formatted[fieldPath] !== undefined) continue;
-          const resolvedValue = resolveFieldPath(fieldPath, rawParams);
+          const resolvedValue = fieldPath.startsWith('@.')
+            ? (fieldPath === '@.value' ? envelope.value : fieldPath === '@.to' ? envelope.to : undefined)
+            : resolveFieldPath(fieldPath, rawParams);
           if (resolvedValue === undefined) continue;
           const rawValue = extractValueString(resolvedValue);
-          const displayValue = await applyFieldFormat(resolvedValue, fieldDef, rawParams, chainId);
+          const displayValue = await applyFieldFormat(resolvedValue, fieldDef, rawParams, chainId, envelope, metadata.metadata?.constants);
           params[fieldPath] = rawValue;
           formatted[fieldPath] = {
             label: fieldDef.label ?? fieldPath,
@@ -822,6 +838,7 @@ export class TransactionDecoder {
       // Substitute template variables in intent
       if (intent.includes('{')) {
         intent = intent.replace(/\{([#@]?[\w.\[\]]+)(?::(\w+))?\}/g, (match, path) => {
+          if (path.startsWith('@.')) return formatted[path]?.value ?? match;
           const normalizedPath = String(path).replace(/^#\.|^@\./, '');
           const value =
             formatted[normalizedPath]?.value ??

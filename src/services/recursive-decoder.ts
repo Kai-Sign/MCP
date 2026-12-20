@@ -285,7 +285,7 @@ export class RecursiveCalldataDecoder {
 
     let decoded: DecodedTransaction;
     try {
-      decoded = await transactionDecoder.decodeCalldata(data, target, chainId);
+      decoded = await transactionDecoder.decodeCalldata(data, target, chainId, value);
     } catch (error) {
       const message = (error as Error).message;
       decoded = {
