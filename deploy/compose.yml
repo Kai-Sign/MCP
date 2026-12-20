@@ -83,6 +83,9 @@ services:
     network_mode: service:tailscale
     environment:
       KAISIGN_WALLET_RPC_UPSTREAM: http://light-client:8545
+      KAISIGN_UPSTREAM_KIND: light-client
+      # Optional: in-app Level 3 AI explanations (otherwise the page offers copy-prompt)
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       KAISIGN_RPC_TOKEN: ${KAISIGN_RPC_TOKEN:?Set KAISIGN_RPC_TOKEN}
       KAISIGN_APPROVAL_KEY: ${KAISIGN_APPROVAL_KEY:?Set KAISIGN_APPROVAL_KEY}
       KAISIGN_PUBLIC_URL: ${KAISIGN_PUBLIC_URL:-}

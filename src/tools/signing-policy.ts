@@ -7,7 +7,7 @@
 
 import type { RecursiveCallNode, ContractUsage } from '../services/recursive-decoder.js';
 
-export type ContractAttestation = 'leaf-verified' | 'local-metadata' | 'revoked' | 'none' | 'error';
+export type ContractAttestation = 'leaf-verified' | 'local-metadata' | 'ef-registry' | 'sourcify' | 'revoked' | 'none' | 'error';
 
 export interface ContractSummary extends ContractUsage {
   attestation: ContractAttestation;
@@ -73,6 +73,17 @@ export function computeSigningStatus(input: SigningStatusInput): SigningStatus {
   if (attestedContracts === totalContracts && totalContracts > 0) {
     return { verdict: 'safe', reason: 'fully decoded; all contracts registry-attested', ...base };
   }
+  const publicSources = [
+    input.contracts.some(c => c.attestation === 'ef-registry') ? 'Ethereum Foundation ERC-7730 registry' : undefined,
+    input.contracts.some(c => c.attestation === 'sourcify') ? 'Sourcify-verified ABI' : undefined
+  ].filter(Boolean);
+  if (publicSources.length) {
+    return {
+      verdict: 'review',
+      reason: `fully decoded via ${publicSources.join(' + ')}; ${attestedContracts}/${totalContracts} contracts KaiSign registry-attested`,
+      ...base
+    };
+  }
   return {
     verdict: 'review',
     reason: `fully decoded from local metadata; ${attestedContracts}/${totalContracts} contracts registry-attested (registry attestation pending)`,
@@ -121,6 +132,8 @@ export function renderCallTree(root: RecursiveCallNode, contracts: ContractSumma
 const ATTESTATION_LABEL: Record<ContractAttestation, string> = {
   'leaf-verified': 'registry-attested',
   'local-metadata': 'local metadata',
+  'ef-registry': 'Ethereum Foundation ERC-7730 registry',
+  sourcify: 'Sourcify-verified ABI',
   revoked: 'REVOKED',
   none: 'no metadata',
   error: 'verification error'

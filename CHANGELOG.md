@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Three-level clear-signing rendering** (`docs/RENDERING_LEVELS.md`):
+  - **Level 1:** Ethereum Foundation ERC-7730 registry (index lookup, ABI built from v2 signature keys, `$ref`/`includes` resolved), then Sourcify-verified ABI with NatSpec intents. Both render as REVIEW. Functions whose display would hide an embedded call are skipped.
+  - **Level 2:** KaiSign registry. An on-chain attested file still wins over Level 1. Contracts count as attested only when the attested file rendered them.
+  - **Level 3:** AI translation from Sourcify's signature database, using only signatures that re-encode the calldata exactly. In-app explanation via Claude (`@anthropic-ai/sdk`, `ANTHROPIC_API_KEY`) or a copy-prompt for any AI. The verdict stays REJECT. The card offers a pre-filled ERC-7730 draft and the smart-account submission steps (`init_submission_scope` → `prepare_sponsored_commit` → `prepare_sponsored_reveal`).
+  - **Check a transaction** box on the approval page (`POST /translate`): runs all levels on pasted data.
+- **Hosted alternative RPC:** the gateway runs in front of any Ethereum RPC provider (`KAISIGN_UPSTREAM_KIND=rpc`, the default; `KAISIGN_CHAIN_ID` picks a built-in public RPC). Light-client features (`/status`, tag rewriting, verified-read labels) apply only to real light clients. Upstream URLs are shown host-only so provider API keys stay private. One-click deploy via `render.yaml` (Render) and `deploy/railway.json` (Railway). Platform public URLs and generated (base64) secrets are picked up automatically. An unwritable data dir falls back with a warning. Guide: `docs/HOSTED_RPC.md`.
+
 - **Nethermind light client support** (NethermindEth/nethermind#14457) — `LIGHT_CLIENT_RPC_URL` routes registry reads (`smtRoot`, attestations) and proxy-slot reads through the locally verified light-client RPC; results report `registryReadVia`. Registry log replay uses 512-block chunks, falling back to public RPCs only for root-checked log input (`LIGHT_CLIENT_ONLY=true` disables).
 - **KaiSign Wallet RPC** (`npm run start:wallet-rpc`, `kaisign-wallet-rpc`) — wallet-facing RPC in front of the light client that holds each `eth_sendRawTransaction`, clear-signs it, and relays it after one-click approval (browser page, terminal `y`/`n`, or `--auto-approve safe`). Maps `pending`/`safe` block tags and serves pending nonces so stock wallets work with the light client.
 - Gnosis (chain 100) RPC defaults and Gnosis/Hoodi chain names.

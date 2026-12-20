@@ -1,0 +1,42 @@
+# One-click deploy of the KaiSign clear-signing RPC to Render (docs/HOSTED_RPC.md).
+# "Deploy to Render": https://render.com/deploy?repo=https://github.com/Kai-Sign/MCP
+#
+# Result: an alternative wallet RPC at https://<service>.onrender.com/rpc/<token> that
+# forwards to a public Ethereum RPC and holds every transaction for clear-signed approval
+# on https://<service>.onrender.com/a/<key>/ (open it on your phone, Add to Home Screen).
+# Both links are printed in the service logs on start.
+services:
+  - type: web
+    name: kaisign-rpc
+    runtime: docker
+    dockerfilePath: ./deploy/Dockerfile
+    dockerContext: .
+    # A paid instance: free instances sleep when idle (approvals and phone alerts would stop)
+    # and cannot keep a disk (settings, alert devices and activation would reset on deploy).
+    plan: starter
+    healthCheckPath: /healthz
+    disk:
+      name: kaisign-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: KAISIGN_CHAIN_ID
+        value: "1"              # 1 Ethereum · 8453 Base · 10 Optimism · 42161 Arbitrum · 11155111 Sepolia
+      - key: KAISIGN_WALLET_RPC_UPSTREAM
+        sync: false             # optional: your own provider URL (Alchemy, Infura, …); blank = public RPC
+      - key: KAISIGN_WALLET_RPC_HOST
+        value: 0.0.0.0
+      - key: KAISIGN_WALLET_RPC_PORT
+        value: "8546"
+      - key: PORT
+        value: "8546"
+      - key: KAISIGN_RPC_TOKEN
+        generateValue: true
+      - key: KAISIGN_APPROVAL_KEY
+        generateValue: true
+      - key: KAISIGN_APPROVAL_TIMEOUT_SECONDS
+        value: "180"
+      - key: ANTHROPIC_API_KEY
+        sync: false             # optional: in-app Level 3 AI explanations
+      - key: KAISIGN_FEE_RECIPIENT
+        sync: false             # optional: one-time USDC activation fee recipient

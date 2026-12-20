@@ -30,6 +30,8 @@ export interface ContractUsage {
   name?: string;
   calls: number;
   decoded: boolean;
+  /** Rendering level that decoded this contract's calls */
+  source?: 'ef-registry' | 'sourcify' | 'kaisign';
 }
 
 export interface RecursiveDecodeResult {
@@ -169,6 +171,10 @@ function contractName(decoded: DecodedTransaction): string | undefined {
   return meta?.context?.contract?.name ?? meta?.metadata?.name ?? meta?.metadata?.owner;
 }
 
+function metadataSource(decoded: DecodedTransaction): ContractUsage['source'] {
+  return decoded.success ? (decoded.metadata as ContractMetadata | undefined)?._source : undefined;
+}
+
 function recordContractUsage(ctx: DecodeContext, decoded: DecodedTransaction, target: string, chainId: number) {
   ctx.totalCalls++;
   if (decoded.success) ctx.decodedCalls++;
@@ -179,13 +185,15 @@ function recordContractUsage(ctx: DecodeContext, decoded: DecodedTransaction, ta
     existing.calls++;
     existing.decoded = existing.decoded && decoded.success;
     existing.name = existing.name ?? contractName(decoded);
+    existing.source = existing.source ?? metadataSource(decoded);
   } else {
     ctx.contracts.set(key, {
       address: target,
       chainId,
       name: contractName(decoded),
       calls: 1,
-      decoded: decoded.success
+      decoded: decoded.success,
+      source: metadataSource(decoded)
     });
   }
 }

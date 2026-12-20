@@ -9,6 +9,8 @@ export default defineConfig(({ mode }) => ({
     hookTimeout: 30000,
     include: ['tests/**/*.test.ts'],
     exclude: ['node_modules', 'dist'],
-    env: loadEnv(mode ?? 'test', process.cwd(), '')
+    // Public sources (EF registry, Sourcify) and the AI fallback stay off unless a test
+    // opts in with a mocked fetcher, so results never depend on third-party services.
+    env: { KAISIGN_PUBLIC_SOURCES: 'off', KAISIGN_AI: 'off', ...loadEnv(mode ?? 'test', process.cwd(), '') }
   }
 }));

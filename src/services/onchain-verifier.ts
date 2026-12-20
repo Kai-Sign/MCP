@@ -61,7 +61,7 @@ export interface AttestationComponents {
 
 export interface VerificationResult {
   verified: boolean;
-  source: 'leaf-verified' | 'local-metadata' | 'mismatch' | 'error';
+  source: 'leaf-verified' | 'local-metadata' | 'mismatch' | 'error' | 'ef-registry' | 'sourcify';
   details: string | null;
   hash: string | null;
   onChainHash: string | null;

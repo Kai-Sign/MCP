@@ -17,33 +17,27 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from 'node:http';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import QRCode from 'qrcode';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { Transaction, formatEther, formatUnits } from 'ethers';
-import { clearSignTransaction } from './tools/clear-sign-transaction.js';
-import { formatPlain } from './cli.js';
+import { renderTransaction, explainView, type ClearSignView } from './services/rendering-levels.js';
+import { publicSourcesEnabled } from './services/ef-registry.js';
+import { aiExplainer } from './services/ai-explainer.js';
+import { RPC_URLS } from './config/constants.js';
 import { lightClients, parseLightClientConfig } from './services/light-client.js';
 import { ActivationManager, feeConfigFromEnv } from './services/activation.js';
 import { PushNotifier, SERVICE_WORKER_JS } from './services/push.js';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
-export type Verdict = 'safe' | 'review' | 'reject';
-
-export interface ClearSignView {
-  verdict: Verdict;
-  reason: string;
-  intent: string;
-  /** Same multi-line text the `kaisign clear-sign` CLI prints */
-  text: string;
-  warnings: string[];
-}
+export type { Verdict, ClearSignView, RenderingLevel } from './services/rendering-levels.js';
 
 export interface TxSummary {
   hash: string;
@@ -72,8 +66,10 @@ export interface Approval {
 }
 
 export interface WalletRpcOptions {
-  /** Light client JSON-RPC URL (default http://127.0.0.1:8545) */
+  /** Upstream JSON-RPC URL: a Nethermind light client or any Ethereum RPC provider */
   upstream: string;
+  /** 'light-client' probes /status and its quirks; 'rpc' is any ordinary provider (default) */
+  upstreamKind?: 'light-client' | 'rpc';
   host?: string;
   port?: number;
   /** 'safe' broadcasts SAFE (fully decoded + registry-attested) transactions without a click */
@@ -82,6 +78,8 @@ export interface WalletRpcOptions {
   /** Map `pending`→`latest` and `safe`→`finalized` (the light client rejects both) */
   rewriteBlockTags?: boolean;
   clearSign?: (tx: Transaction, chainId: number) => Promise<ClearSignView>;
+  /** Level 3: fill in the AI explanation (in place) after the approval is shown */
+  explain?: (view: ClearSignView) => Promise<ClearSignView>;
   log?: (message: string) => void;
   /** Called when a transaction needs a human decision */
   onPending?: (approval: Approval) => void;
@@ -165,49 +163,15 @@ function nativeSymbol(chainId: number): string {
 // ─── Clear signing ──────────────────────────────────────────────────────────
 
 export async function defaultClearSign(tx: Transaction, chainId: number): Promise<ClearSignView> {
-  const symbol = nativeSymbol(chainId);
-  const value = `${formatEther(tx.value)} ${symbol}`;
+  return renderTransaction({ chainId, to: tx.to, data: tx.data, value: tx.value, from: tx.from ?? undefined });
+}
 
-  if (!tx.to) {
-    const bytes = (tx.data.length - 2) / 2;
-    return {
-      verdict: 'review',
-      reason: 'contract deployment: init code cannot be clear-signed',
-      intent: `Deploy a contract (${bytes} bytes of init code)${tx.value > 0n ? `, sending ${value}` : ''}`,
-      text: `KaiSign clear-sign\nVerdict:  REVIEW — contract deployment\nIntent: Deploy a contract (${bytes} bytes of init code)\nValue: ${value}\n`,
-      warnings: []
-    };
-  }
-
-  if (!tx.data || tx.data === '0x') {
-    return {
-      verdict: 'review',
-      reason: 'plain value transfer: no calldata, confirm the recipient',
-      intent: `Send ${value} to ${tx.to}`,
-      text: `KaiSign clear-sign\nVerdict:  REVIEW — plain value transfer\nIntent: Send ${value} to ${tx.to}\n`,
-      warnings: []
-    };
-  }
-
+export function redactUrl(url: string): string {
   try {
-    const result = await clearSignTransaction({ to: tx.to, data: tx.data, chainId, value: tx.value.toString() });
-    const verdict: Verdict = result.signing?.verdict ?? (result.safeToSign ? 'safe' : 'review');
-    return {
-      verdict,
-      reason: result.signing?.reason ?? (result.safeToSign ? 'fully clear-signed' : 'not fully clear-signed'),
-      intent: String(result.aggregatedIntent || result.intent || 'Unknown transaction'),
-      text: formatPlain(result as unknown as Record<string, unknown>),
-      warnings: result.warnings ?? []
-    };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return {
-      verdict: 'reject',
-      reason: `could not clear-sign: ${message}`,
-      intent: `Unknown call to ${tx.to}`,
-      text: `KaiSign clear-sign\nVerdict:  REJECT — could not clear-sign: ${message}\n`,
-      warnings: [message]
-    };
+    const u = new URL(url);
+    return `${u.protocol}//${u.host}${u.pathname.length > 1 || u.search ? '/…' : ''}`;
+  } catch {
+    return '(invalid URL)';
   }
 }
 
@@ -332,9 +296,11 @@ export class WalletRpcGateway {
       push: options.push,
       settingsFile: options.settingsFile,
       upstream: options.upstream,
+      upstreamKind: options.upstreamKind ?? 'rpc',
       autoApprove: options.autoApprove ?? 'none',
       rewriteBlockTags: options.rewriteBlockTags ?? true,
       clearSign: options.clearSign ?? defaultClearSign,
+      explain: options.explain ?? (view => explainView(view)),
       log: options.log ?? ((message: string) => console.error(message)),
       onPending: options.onPending
     };
@@ -541,6 +507,8 @@ export class WalletRpcGateway {
     };
     this.approvals.set(approval.id, approval);
     this.prune();
+    // The AI explanation can take seconds; show the approval now and fill it in when ready.
+    if (approval.clearSign.level === 3) void this.options.explain(approval.clearSign).catch(() => undefined);
 
     const decision = await this.awaitDecision(approval, res);
     approval.decidedBy = decision.by;
@@ -761,6 +729,24 @@ export class WalletRpcGateway {
       this.sendJson(req, res, 200, { delivered });
       return;
     }
+    if (req.method === 'POST' && sub === '/translate') {
+      // "Paste a transaction": run all three levels on data the owner pastes, no broadcast.
+      const body = await this.readJson(req) as { to?: unknown; data?: unknown; value?: unknown; chainId?: unknown; from?: unknown } | undefined;
+      const to = typeof body?.to === 'string' && /^0x[0-9a-fA-F]{40}$/.test(body.to) ? body.to : undefined;
+      const data = typeof body?.data === 'string' && /^0x([0-9a-fA-F]{2})*$/.test(body.data.trim()) ? body.data.trim() : undefined;
+      let value: bigint;
+      try { value = BigInt(typeof body?.value === 'string' || typeof body?.value === 'number' ? body.value : 0); } catch { value = -1n; }
+      if (!to || !data || value < 0n) {
+        this.sendJson(req, res, 400, { error: 'need to (0x address), data (0x hex) and an optional value in wei' });
+        return;
+      }
+      let chainId = Number(body?.chainId);
+      if (!Number.isInteger(chainId) || chainId <= 0) chainId = await this.chainId().catch(() => 1);
+      const view = await renderTransaction({ chainId, to, data, value, from: typeof body?.from === 'string' ? body.from : undefined });
+      await Promise.race([this.options.explain(view), new Promise(resolve => setTimeout(resolve, 45_000))]);
+      this.sendJson(req, res, 200, { chainId, view });
+      return;
+    }
     const extendMatch = /^\/approvals\/([^/]+)\/extend$/.exec(sub);
     if (req.method === 'POST' && extendMatch) {
       const expiresAt = this.extend(extendMatch[1]);
@@ -807,18 +793,22 @@ export class WalletRpcGateway {
 
   private async sendStatus(req: IncomingMessage, res: ServerResponse): Promise<void> {
     let lightClient: unknown = null;
-    try {
-      const statusUrl = new URL('/status', this.options.upstream);
-      const response = await fetch(statusUrl, { signal: AbortSignal.timeout(5000) });
-      lightClient = await response.json();
-    } catch (error) {
-      lightClient = { error: error instanceof Error ? error.message : String(error) };
+    if (this.options.upstreamKind === 'light-client') {
+      try {
+        const statusUrl = new URL('/status', this.options.upstream);
+        const response = await fetch(statusUrl, { signal: AbortSignal.timeout(5000) });
+        lightClient = await response.json();
+      } catch (error) {
+        lightClient = { error: error instanceof Error ? error.message : String(error) };
+      }
     }
     let chainId: number | null = null;
     try { chainId = await this.chainId(); } catch { /* reported via lightClient */ }
     this.sendJson(req, res, 200, {
       gateway: 'kaisign-wallet-rpc',
-      upstream: this.options.upstream,
+      // Provider URLs often embed an API key in the path: show the host only.
+      upstream: redactUrl(this.options.upstream),
+      upstreamKind: this.options.upstreamKind,
       chainId,
       autoApprove: this.options.autoApprove,
       pending: this.list().pending.length,
@@ -927,7 +917,7 @@ function approvalPage(nonce: string, token: string, base: string): string {
   .row { display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; font-size:13px; padding:6px 0; border-top:1px solid var(--line); }
   .row:first-child { border-top:0; }
   code { font-family:ui-monospace,Menlo,monospace; font-size:13px; }
-  .warn { color:var(--reject); font-size:13px; margin:4px 0 0; }
+  .warn { color:var(--reject); font-size:13px; margin:4px 0 0; overflow-wrap:anywhere; }
   .pay h2, .wallet h2 { font-size:17px; margin:0 0 6px; }
   .amount { font-size:28px; font-weight:700; margin:6px 0 2px; overflow-wrap:anywhere; }
   .stack { display:flex; flex-direction:column; gap:10px; margin-top:14px; }
@@ -945,6 +935,22 @@ function approvalPage(nonce: string, token: string, base: string): string {
   .setting:first-of-type { border-top:0; }
   .setting select { font:15px system-ui,sans-serif; padding:8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); }
   .setting button { flex:0 0 auto; padding:8px 12px; font-size:14px; }
+  .level { display:inline-block; font-size:12px; font-weight:600; padding:2px 8px; border-radius:999px; background:var(--bg); border:1px solid var(--line); margin-left:6px; }
+  .level.l3 { color:var(--reject); border-color:currentColor; }
+  .sources { font-size:13px; color:var(--muted); margin-top:2px; }
+  .ai { border:1px dashed var(--line); border-radius:10px; padding:10px 12px; margin-top:10px; font-size:14px; }
+  .ai h3, .submit h3 { font-size:14px; margin:0 0 6px; }
+  .ai ul { margin:6px 0 0; padding-left:20px; }
+  .ai .small, .submit .small { font-size:12px; color:var(--muted); }
+  .tools { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+  .tools button, .tools a.btn { flex:0 0 auto; padding:8px 12px; font-size:14px; }
+  .submit { margin-top:10px; font-size:14px; }
+  .submit ol { margin:6px 0; padding-left:20px; }
+  .submit code { overflow-wrap:anywhere; }
+  .translate label { display:block; font-size:13px; color:var(--muted); margin-top:8px; }
+  .translate input, .translate textarea { width:100%; font:13px ui-monospace,Menlo,monospace; padding:8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); }
+  .translate textarea { min-height:90px; }
+  .translate .grid { display:grid; grid-template-columns:1fr 1fr; gap:0 10px; }
 </style>
 </head>
 <body>
@@ -954,6 +960,16 @@ function approvalPage(nonce: string, token: string, base: string): string {
   <div id="activation"></div>
   <div id="pending"></div>
   <div id="wallet"></div>
+  <div class="card translate">
+    <h2 style="font-size:17px;margin:0 0 4px">Check a transaction</h2>
+    <div class="muted">Paste transaction data to see it clear-signed (Level 1 → 2 → 3). Nothing is sent.</div>
+    <label for="trTo">To (contract address)</label><input id="trTo" placeholder="0x…" autocomplete="off" spellcheck="false">
+    <label for="trData">Data (calldata)</label><textarea id="trData" placeholder="0x…" spellcheck="false"></textarea>
+    <div class="grid"><div><label for="trValue">Value (wei)</label><input id="trValue" value="0" inputmode="numeric"></div>
+      <div><label for="trChain">Chain ID</label><input id="trChain" placeholder="this node's chain" inputmode="numeric"></div></div>
+    <div class="tools"><button id="trGo" class="primary">Translate</button></div>
+    <div id="trOut"></div>
+  </div>
   <div class="card settings">
     <h2>Settings</h2>
     <div class="setting"><div><div>Phone notifications</div><div class="muted" id="pushState">Checking…</div></div><div><button id="pushBtn" hidden>Enable</button> <button id="pushTest" hidden>Test</button></div></div>
@@ -982,8 +998,10 @@ function card(a) {
   const c = $('div', 'card');
   const v = a.clearSign.verdict;
   c.append($('span', 'badge ' + v, v.toUpperCase()), $('span', 'muted', '  #' + a.id + ' · ' + a.clearSign.reason));
+  c.append(levelLine(a.clearSign));
   c.append($('div', 'intent', a.clearSign.intent));
   for (const w of a.clearSign.warnings || []) c.append($('p', 'warn', '⚠ ' + w));
+  if (a.clearSign.level === 3) c.append(...levelThree(a.clearSign));
   const dl = $('dl');
   const add = (k, val) => { dl.append($('dt', '', k), $('dd', '', val)); };
   add('From', a.tx.from); add('To', a.tx.to || '(contract creation)'); add('Value', fmtWei(a.tx.value, a.tx.chainId));
@@ -1004,6 +1022,76 @@ function card(a) {
   t.append(left, more); c.append(t);
   return c;
 }
+
+const LEVELS = { 0: 'No calldata', 1: 'Level 1 · Public registry', 2: 'Level 2 · KaiSign registry', 3: 'Level 3 · AI translation (unverified)' };
+
+function levelLine(view) {
+  const box = $('div');
+  box.append($('span', 'level' + (view.level === 3 ? ' l3' : ''), LEVELS[view.level] || ''));
+  if (view.sources && view.sources.length) box.append($('div', 'sources', 'Rendered with: ' + view.sources.join(' + ')));
+  return box;
+}
+
+async function copyText(btn, text) {
+  try { await navigator.clipboard.writeText(text); const old = btn.textContent; btn.textContent = 'Copied'; setTimeout(() => btn.textContent = old, 1500); } catch {}
+}
+
+function levelThree(view) {
+  const out = [];
+  const ai = $('div', 'ai');
+  ai.append($('h3', '', 'AI translation — advice only, not a verification'));
+  if (view.aiStatus === 'done' && view.ai) {
+    ai.append($('div', '', view.ai.summary), $('div', 'small', view.ai.action));
+    if (view.ai.risks && view.ai.risks.length) { const ul = $('ul'); for (const r of view.ai.risks) ul.append($('li', 'warn', r)); ai.append(ul); }
+    ai.append($('div', 'small', 'Confidence: ' + view.ai.confidence + ' · ' + view.ai.model));
+  } else if (view.aiStatus === 'pending') {
+    ai.append($('div', 'small', 'Asking the AI…'));
+  } else {
+    ai.append($('div', 'small', view.aiStatus === 'failed' ? 'The AI could not explain this one.' : 'No AI is configured on this node.') ,
+      $('div', 'small', 'Copy the prompt and paste it into any AI assistant (Claude, ChatGPT, …). It includes the decoded function from verified selectors.'));
+  }
+  const tools = $('div', 'tools');
+  const copy = $('button', '', 'Copy prompt for any AI'); copy.onclick = () => copyText(copy, view.aiPrompt || '');
+  tools.append(copy); ai.append(tools);
+  out.push(ai);
+
+  if (view.submit) {
+    const s = view.submit;
+    const sub = $('details', 'submit');
+    sub.append($('summary', '', 'Fix this for everyone: submit clear-signing metadata'));
+    const blob = new Blob([JSON.stringify(s.draft, null, 2) + '\\n'], { type: 'application/json' });
+    const dl = $('a', 'btn', 'Download draft metadata (ERC-7730)'); dl.href = URL.createObjectURL(blob); dl.download = 'calldata-' + s.address.slice(2, 10) + '.json';
+    const ol = $('ol');
+    ol.append($('li', '', 'Fill in the TODOs in the draft (labels, intent, formats).'));
+    const li2 = $('li'); li2.append('In your own KaiSign MCP (runs on your machine, independent of this node), run '); li2.append($('code', '', 'init_submission_scope')); li2.append(' with your smart-account address.'); ol.append(li2);
+    const li3 = $('li'); li3.append('Run '); li3.append($('code', '', 'prepare_sponsored_commit')); li3.append(' with the file, send the returned transaction from your smart account, then '); li3.append($('code', '', 'prepare_sponsored_reveal')); li3.append(' once it is mined.'); ol.append(li3);
+    ol.append($('li', '', 'Optional: also open a pull request to the Ethereum Foundation ERC-7730 registry so every wallet gets it.'));
+    const t = $('div', 'tools'); const cp = $('button', '', 'Copy contract + selector'); cp.onclick = () => copyText(cp, 'chainId ' + s.chainId + ' · ' + s.address + ' · ' + s.selector);
+    t.append(dl, cp);
+    sub.append($('div', 'small', 'Contract ' + s.address + ' · chain ' + s.chainId + ' · selector ' + s.selector), ol, t);
+    out.push(sub);
+  }
+  return out;
+}
+
+document.getElementById('trGo').onclick = async () => {
+  const out = document.getElementById('trOut'); const btn = document.getElementById('trGo');
+  const body = { to: document.getElementById('trTo').value.trim(), data: document.getElementById('trData').value.replace(/\\s+/g, ''), value: document.getElementById('trValue').value.trim() || '0' };
+  const chain = document.getElementById('trChain').value.trim(); if (chain) body.chainId = Number(chain);
+  btn.disabled = true; btn.textContent = 'Translating…'; out.replaceChildren();
+  try {
+    const r = await fetch(BASE + '/translate', { method:'POST', headers:{ 'X-KaiSign-Token': TOKEN, 'Content-Type':'application/json' }, body: JSON.stringify(body) });
+    const res = await r.json();
+    if (!r.ok) { out.append($('p', 'warn', res.error || 'Could not translate')); return; }
+    const v = res.view; const c = $('div');
+    c.append($('span', 'badge ' + v.verdict, v.verdict.toUpperCase()), $('span', 'muted', '  ' + v.reason), levelLine(v), $('div', 'intent', v.intent));
+    for (const w of v.warnings || []) c.append($('p', 'warn', '⚠ ' + w));
+    if (v.level === 3) c.append(...levelThree(v));
+    const det = $('details'); det.append($('summary', 'muted', 'Full clear-sign report'), $('pre', '', v.text)); c.append(det);
+    out.append(c);
+  } catch (e) { out.append($('p', 'warn', String(e))); }
+  finally { btn.disabled = false; btn.textContent = 'Translate'; }
+};
 
 function copyRow(text) {
   const row = $('div', 'copy'); const code = $('code', '', text); const b = $('button', '', 'Copy');
@@ -1082,9 +1170,10 @@ async function refresh() {
     if (status) {
       const lc = status.lightClient || {};
       const fresh = lc.latest && typeof lc.latest.fresh === 'boolean' ? (lc.latest.fresh ? 'fresh head' : 'STALE head') : (lc.startupStage || lc.error || 'unknown');
-      document.getElementById('conn').textContent = 'Node: ' + location.host + ' · chain ' + status.chainId + ' · light client: ' + fresh + ' · auto-approve: ' + status.autoApprove;
+      const up = status.upstreamKind === 'light-client' ? 'light client: ' + fresh : 'upstream RPC: ' + status.upstream;
+      document.getElementById('conn').textContent = 'Node: ' + location.host + ' · chain ' + status.chainId + ' · ' + up + ' · auto-approve: ' + status.autoApprove;
     }
-    const key = JSON.stringify(list.pending.map(a => [a.id, a.expiresAt]));
+    const key = JSON.stringify(list.pending.map(a => [a.id, a.expiresAt, a.clearSign.aiStatus]));
     if (key !== shown) {
       shown = key;
       const box = document.getElementById('pending');
@@ -1180,14 +1269,22 @@ function parseFlags(argv: string[]): Record<string, string | boolean> {
 
 function usage(): string {
   return [
-    'Usage: kaisign-wallet-rpc [--upstream http://127.0.0.1:8545] [--port 8546] [--auto-approve none|safe]',
-    '                          [--timeout 180] [--no-rewrite-tags] [--open]',
+    'Usage: kaisign-wallet-rpc [--upstream <any Ethereum RPC URL>] [--upstream-kind rpc|light-client]',
+    '                          [--port 8546] [--auto-approve none|safe] [--timeout 180] [--no-rewrite-tags] [--open]',
     '',
     'Point your wallet at http://127.0.0.1:8546. Every eth_sendRawTransaction is clear-signed by',
     'KaiSign and held until you approve it in the browser page, or type y / n here.',
     '',
     'Env: KAISIGN_WALLET_RPC_UPSTREAM, KAISIGN_WALLET_RPC_PORT, KAISIGN_WALLET_RPC_HOST,',
-    '     KAISIGN_AUTO_APPROVE, KAISIGN_APPROVAL_TIMEOUT_SECONDS, LIGHT_CLIENT_RPC_URL',
+    '     KAISIGN_AUTO_APPROVE, KAISIGN_APPROVAL_TIMEOUT_SECONDS, LIGHT_CLIENT_RPC_URL,',
+    '     KAISIGN_UPSTREAM_KIND (rpc | light-client; auto-detected from LIGHT_CLIENT_RPC_URL),',
+    '     KAISIGN_CHAIN_ID (no upstream set: use that chain\'s built-in public RPC, e.g. 1, 8453, 11155111)',
+    '',
+    'Rendering levels (docs/RENDERING_LEVELS.md):',
+    '  KAISIGN_PUBLIC_SOURCES=off                disable Level 1 (EF registry + Sourcify)',
+    '  KAISIGN_EF_REGISTRY_REF                   pin the EF registry to a commit (default master)',
+    '  ANTHROPIC_API_KEY                         enable in-app Level 3 AI (else: copy-prompt)',
+    '  KAISIGN_AI=off, KAISIGN_AI_MODEL          disable AI / choose model (default claude-opus-5-5)',
     '',
     'Remote mode (VPS / tailnet, see docs/REMOTE_DEPLOY.md):',
     '  KAISIGN_RPC_TOKEN, KAISIGN_APPROVAL_KEY   secrets (>= 32 URL-safe chars) -> /rpc/<token>, /a/<key>/',
@@ -1197,6 +1294,34 @@ function usage(): string {
     '  KAISIGN_PUSH=off                          disable Web Push notifications',
     '  KAISIGN_APPROVAL_TIMEOUT_SECONDS          default 180 (30-1800); also adjustable on the approvals page'
   ].join('\n');
+}
+
+/**
+ * Secrets must be URL-safe because they live in URL paths. Platforms that generate
+ * secrets (e.g. Render's generateValue) emit base64 with + / =, so derive a stable
+ * URL-safe form from those instead of refusing to start.
+ */
+export function urlSafeSecret(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  if (/^[A-Za-z0-9_-]+$/.test(trimmed)) return trimmed;
+  return createHash('sha256').update(trimmed).digest('base64url');
+}
+
+/** Use the configured data dir if writable; otherwise warn loudly and keep running. */
+function writableDataDir(dir: string): string {
+  try {
+    mkdirSync(dir, { recursive: true });
+    const probe = join(dir, '.write-test');
+    writeFileSync(probe, '');
+    rmSync(probe);
+    return dir;
+  } catch (error) {
+    const fallback = join(tmpdir(), 'kaisign');
+    mkdirSync(fallback, { recursive: true });
+    console.error(`WARNING: ${dir} is not writable (${error instanceof Error ? error.message : String(error)}). Using ${fallback}: settings, phone-notification devices and activation state will NOT survive a restart. Attach a persistent disk at ${dir}.`);
+    return fallback;
+  }
 }
 
 function openBrowser(url: string): void {
@@ -1214,15 +1339,28 @@ async function main(): Promise<void> {
     return;
   }
 
-  const lightClientDefault = parseLightClientConfig(process.env.LIGHT_CLIENT_RPC_URL)[0]?.url;
-  const upstream = String(flags.upstream ?? process.env.KAISIGN_WALLET_RPC_UPSTREAM ?? lightClientDefault ?? 'http://127.0.0.1:8545');
-  const port = Number(flags.port ?? process.env.KAISIGN_WALLET_RPC_PORT ?? 8546);
+  const lightClientUrls = parseLightClientConfig(process.env.LIGHT_CLIENT_RPC_URL).map(entry => entry.url);
+  // KAISIGN_CHAIN_ID alone is enough: it picks that chain's built-in public RPC.
+  const chainDefault = process.env.KAISIGN_CHAIN_ID ? RPC_URLS[Number(process.env.KAISIGN_CHAIN_ID)]?.[0] : undefined;
+  if (process.env.KAISIGN_CHAIN_ID && !chainDefault && !flags.upstream && !process.env.KAISIGN_WALLET_RPC_UPSTREAM?.trim()) {
+    console.error(`No built-in RPC for chain ${process.env.KAISIGN_CHAIN_ID}; set KAISIGN_WALLET_RPC_UPSTREAM.`);
+    process.exit(1);
+  }
+  // Blank env values (e.g. an optional field left empty on a hosting dashboard) count as unset.
+  const upstream = String(flags.upstream || process.env.KAISIGN_WALLET_RPC_UPSTREAM?.trim() || lightClientUrls[0] || chainDefault || 'http://127.0.0.1:8545');
+  // Only a real light client gets light-client treatment (verified-read labels, /status,
+  // block-tag rewriting). Any other URL is an ordinary RPC provider.
+  const kindSetting = String(flags['upstream-kind'] ?? process.env.KAISIGN_UPSTREAM_KIND ?? '').toLowerCase();
+  const upstreamKind: 'light-client' | 'rpc' = kindSetting === 'light-client' || kindSetting === 'rpc'
+    ? kindSetting
+    : lightClientUrls.includes(upstream) ? 'light-client' : 'rpc';
+  const port = Number(flags.port ?? process.env.KAISIGN_WALLET_RPC_PORT ?? process.env.PORT ?? 8546);
   const host = String(flags.host ?? process.env.KAISIGN_WALLET_RPC_HOST ?? '127.0.0.1');
   const autoApprove = String(flags['auto-approve'] ?? process.env.KAISIGN_AUTO_APPROVE ?? 'none') === 'safe' ? 'safe' : 'none';
   const timeoutSeconds = clampTimeoutSeconds(Number(flags.timeout ?? process.env.KAISIGN_APPROVAL_TIMEOUT_SECONDS ?? DEFAULT_APPROVAL_TIMEOUT_SECONDS));
 
-  const rpcToken = process.env.KAISIGN_RPC_TOKEN?.trim();
-  const approvalKey = process.env.KAISIGN_APPROVAL_KEY?.trim();
+  const rpcToken = urlSafeSecret(process.env.KAISIGN_RPC_TOKEN);
+  const approvalKey = urlSafeSecret(process.env.KAISIGN_APPROVAL_KEY);
   const remote = rpcToken || approvalKey ? { rpcToken: rpcToken ?? '', approvalKey: approvalKey ?? '' } : undefined;
   if (remote && (!remote.rpcToken || !remote.approvalKey)) {
     console.error('Remote mode needs both KAISIGN_RPC_TOKEN and KAISIGN_APPROVAL_KEY.');
@@ -1245,24 +1383,29 @@ async function main(): Promise<void> {
     if (body.error) throw new Error(body.error.message);
     return body.result as T;
   };
-  const dataDir = process.env.KAISIGN_DATA_DIR ?? '.kaisign';
+  const dataDir = writableDataDir(process.env.KAISIGN_DATA_DIR ?? '.kaisign');
   const fee = feeConfigFromEnv();
   const activation = fee ? new ActivationManager(upstreamRpc, fee, join(dataDir, 'activation.json')) : undefined;
   const push = /^(0|false|off|no)$/i.test(process.env.KAISIGN_PUSH ?? '') ? undefined : new PushNotifier(join(dataDir, 'push.json'));
 
   // The upstream light client also verifies KaiSign registry reads when it serves Sepolia.
-  lightClients.add({ url: upstream });
+  if (upstreamKind === 'light-client') lightClients.add({ url: upstream });
 
-  const publicBase = (process.env.KAISIGN_PUBLIC_URL ?? `http://127.0.0.1:${port}`).replace(/\/+$/, '');
+  // Hosted platforms announce their public HTTPS URL; use it when none is configured.
+  const platformUrl = process.env.RENDER_EXTERNAL_URL
+    ?? (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : undefined)
+    ?? (process.env.FLY_APP_NAME ? `https://${process.env.FLY_APP_NAME}.fly.dev` : undefined);
+  const publicBase = (process.env.KAISIGN_PUBLIC_URL || platformUrl || `http://127.0.0.1:${port}`).replace(/\/+$/, '');
   const pageUrl = () => remote ? `${publicBase}/a/${remote.approvalKey}/` : `${publicBase}/`;
   const walletUrl = () => remote ? `${publicBase}/rpc/${remote.rpcToken}` : publicBase;
   const interactive = Boolean(process.stdin.isTTY);
 
   const gateway = new WalletRpcGateway({
     upstream,
+    upstreamKind,
     autoApprove,
     approvalTimeoutMs: timeoutSeconds * 1000,
-    rewriteBlockTags: !flags['no-rewrite-tags'],
+    rewriteBlockTags: upstreamKind === 'light-client' && !flags['no-rewrite-tags'],
     remote,
     activation,
     push,
@@ -1293,7 +1436,8 @@ async function main(): Promise<void> {
     `  Approvals page : ${remote ? pageUrl() : `http://127.0.0.1:${boundPort}/`}`,
     `  Mode           : ${remote ? `remote (listening on ${host}:${boundPort}, path secrets required)` : 'local (loopback only)'}`,
     `  Activation fee : ${fee ? `${fee.amount} to ${fee.recipient} (verified on-chain by this node)` : 'none'}`,
-    `  Light client   : ${upstream}${chainHint === undefined ? '   (not reachable yet — start it, the gateway will retry)' : ''}`,
+    `  Upstream       : ${redactUrl(upstream)} (${upstreamKind === 'light-client' ? 'Nethermind light client' : 'RPC provider'})${chainHint === undefined ? '   (not reachable yet — the gateway will retry)' : ''}`,
+    `  Rendering      : Level 1 ${publicSourcesEnabled() ? 'EF registry + Sourcify' : 'off'} → Level 2 KaiSign registry → Level 3 ${aiExplainer.available ? `AI (${aiExplainer.model})` : 'copy-prompt (set ANTHROPIC_API_KEY for in-app AI)'}`,
     `  Auto-approve   : ${autoApprove === 'safe' ? 'SAFE verdicts (fully decoded + registry-attested)' : 'off — every transaction needs a click'}`,
     `  Timeout        : ${gateway.approvalTimeoutSeconds}s (change on the approvals page; ${MIN_APPROVAL_TIMEOUT_SECONDS}-${MAX_APPROVAL_TIMEOUT_SECONDS}s), then the wallet sees "rejected"`,
     `  Notifications  : ${push ? `Web Push on (${push.count} device${push.count === 1 ? '' : 's'}) — enable on the approvals page` : 'off'}`

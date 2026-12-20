@@ -91,6 +91,20 @@ These contracts have on-chain attested metadata in the KaiSign Registry and can 
 
 When `LIGHT_CLIENT_RPC_URL` points at a Nethermind light client, chains it serves (mainnet, Sepolia, Hoodi, Gnosis) are read through it instead — see [docs/LIGHT_CLIENT.md](docs/LIGHT_CLIENT.md).
 
+## Clear-signing RPC for any wallet (deploy in one click)
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Kai-Sign/MCP)
+
+Deploy your own **alternative RPC endpoint** and add it to any wallet as a custom network. Reads go to an Ethereum RPC provider (public by default, or your own). Every transaction is held, clear-signed, and broadcast only after you approve it on your phone. The approval page is a Home Screen app with push notifications. Setup: [docs/HOSTED_RPC.md](docs/HOSTED_RPC.md) (Render, Railway or Docker).
+
+Rendering happens in three levels ([docs/RENDERING_LEVELS.md](docs/RENDERING_LEVELS.md)):
+
+1. **Public registries.** The [Ethereum Foundation ERC-7730 registry](https://github.com/ethereum/clear-signing-erc7730-registry), then a [Sourcify](https://sourcify.dev)-verified ABI. Verdict: REVIEW.
+2. **KaiSign registry.** On-chain attested metadata, the only source that can be SAFE.
+3. **AI translation.** The selector is decoded with Sourcify's verified signatures and explained by AI (in-app with `ANTHROPIC_API_KEY`, or a copy-prompt for any assistant). The verdict stays REJECT. The card then offers a pre-filled ERC-7730 draft for you to submit through your own KaiSign MCP and smart account.
+
+The page also has a **Check a transaction** box: paste `to` / `data` and see it rendered without sending anything.
+
 ## Wallets + Nethermind Light Client (one-click clear signing)
 
 Point any wallet at the **KaiSign Wallet RPC**. It sits in front of the [Nethermind light client](https://github.com/NethermindEth/nethermind/pull/14457) (verified P2P JSON-RPC on `:8545`), clear-signs every transaction the wallet sends, and relays it only after you click **Approve**.

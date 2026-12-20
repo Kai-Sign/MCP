@@ -372,6 +372,7 @@ Resources:
           DependsOn: [{ ContainerName: light-client, Condition: START }]
           Environment:
             - { Name: KAISIGN_WALLET_RPC_UPSTREAM, Value: "http://127.0.0.1:8545" }
+            - { Name: KAISIGN_UPSTREAM_KIND, Value: "light-client" }
             - { Name: KAISIGN_WALLET_RPC_HOST, Value: "127.0.0.1" }
             - { Name: KAISIGN_WALLET_RPC_PORT, Value: "8546" }
             - Name: KAISIGN_PUBLIC_URL

@@ -17,6 +17,11 @@ import { cacheManager } from './cache-manager.js';
 import { onChainVerifier, VerificationResult } from './onchain-verifier.js';
 import { assertMetadataHashMatches } from './metadata-hash.js';
 import { id as keccakId } from 'ethers';
+import { efRegistry, publicSourcesEnabled } from './ef-registry.js';
+import { sourcify } from './sourcify.js';
+
+/** Where the metadata that rendered a call came from (see docs/RENDERING_LEVELS.md). */
+export type MetadataSource = 'ef-registry' | 'sourcify' | 'kaisign';
 
 const FETCH_TIMEOUT_MS = Number(process.env.KAISIGN_MCP_FETCH_TIMEOUT_MS || 15000);
 
@@ -57,6 +62,10 @@ export interface ContractMetadata {
   recursiveRules?: RecursiveRule[];
   commandRegistries?: Record<string, CommandRegistry>;
   _verification?: VerificationResult;
+  /** Rendering level that produced this metadata */
+  _source?: MetadataSource;
+  /** Registry path / match type, for display */
+  _sourceRef?: string;
 }
 
 export interface RecursiveRule {
@@ -472,21 +481,65 @@ export class MetadataService {
         }
       }
 
+      // Level 2 wins outright when its file is attested on-chain: it is the only source
+      // cryptographically bound to the registry.
+      if (metadata) {
+        metadata._source = 'kaisign';
+        metadata._verification = await this.verifyAgainstRegistry(metadata, normalizedAddress, chainId);
+        if (metadata._verification.verified && metadata._verification.source === 'leaf-verified') {
+          return this.remember(normalizedAddress, chainId, selector, metadata);
+        }
+      }
+
+      // Level 1: Ethereum Foundation ERC-7730 registry, then Sourcify-verified ABI.
+      if (publicSourcesEnabled()) {
+        const publicMetadata = await this.fetchPublicMetadata(normalizedAddress, chainId, selector);
+        if (publicMetadata) return this.remember(normalizedAddress, chainId, selector, publicMetadata);
+      }
+
+      // Level 2 without an attestation yet (local KaiSign file).
       if (!metadata) {
         return null;
       }
-
-      metadata._verification = await this.verifyAgainstRegistry(metadata, normalizedAddress, chainId);
-
-      // Cache result
-      cacheManager.setMetadata(normalizedAddress, chainId, metadata, selector);
-      if (selector) cacheManager.setMetadata(normalizedAddress, chainId, metadata);
-
-      return metadata;
+      return this.remember(normalizedAddress, chainId, selector, metadata);
     } catch (e) {
       console.error('[MetadataService] Failed to fetch metadata:', (e as Error).message);
       return null;
     }
+  }
+
+  private remember(address: string, chainId: number, selector: string | undefined, metadata: ContractMetadata): ContractMetadata {
+    cacheManager.setMetadata(address, chainId, metadata, selector);
+    if (selector) cacheManager.setMetadata(address, chainId, metadata);
+    return metadata;
+  }
+
+  /**
+   * Level 1 lookup. EF registry descriptors are keyed by the address users call (often a
+   * proxy); fall back to the implementation behind an EIP-1967 / Safe proxy. Sourcify
+   * resolves proxies itself.
+   */
+  private async fetchPublicMetadata(address: string, chainId: number, selector?: string): Promise<ContractMetadata | null> {
+    let metadata = await efRegistry.lookup(chainId, address);
+    if (!metadata || !metadataHasSelector(metadata, selector)) {
+      const impl = await this.getImplementationAddress(address, chainId).catch(() => null);
+      const implMetadata = impl && impl !== address ? await efRegistry.lookup(chainId, impl) : null;
+      metadata = implMetadata && metadataHasSelector(implMetadata, selector) ? implMetadata : null;
+    }
+    if (!metadata) metadata = await sourcify.metadataFor(chainId, address, selector);
+    if (!metadata || !metadataHasSelector(metadata, selector)) return null;
+
+    const label = metadata._source === 'ef-registry'
+      ? `rendered from the Ethereum Foundation ERC-7730 registry (${metadata._sourceRef}); not bound to an on-chain KaiSign attestation`
+      : `decoded with a Sourcify-verified ABI (${metadata._sourceRef}); no curated clear-signing display`;
+    metadata._verification = {
+      verified: false,
+      source: metadata._source === 'ef-registry' ? 'ef-registry' : 'sourcify',
+      details: label,
+      hash: null,
+      onChainHash: null
+    };
+    return metadata;
   }
 
   /**

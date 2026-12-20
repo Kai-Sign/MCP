@@ -79,16 +79,21 @@ export async function attestContracts(
   return Promise.all(contracts.map(async (contract): Promise<ContractSummary> => {
     let attestation: ContractAttestation;
     if (skipVerification) {
-      attestation = contract.decoded ? 'local-metadata' : 'none';
+      attestation = contract.source === 'ef-registry' || contract.source === 'sourcify'
+        ? contract.source
+        : contract.decoded ? 'local-metadata' : 'none';
     } else {
       try {
         const result = await onChainVerifier.verifyMetadata(contract.address, contract.chainId);
         if (result.attestationComponents?.revoked) attestation = 'revoked';
+        // An attestation only covers the KaiSign file. If a public source rendered the
+        // calls, the attested file was not what the user saw — report the real source.
+        else if (contract.source === 'ef-registry' || contract.source === 'sourcify') attestation = contract.source;
         else if (result.verified && result.source === 'leaf-verified') attestation = 'leaf-verified';
         else if (result.source === 'mismatch' || result.source === 'error') attestation = 'error';
         else attestation = contract.decoded ? 'local-metadata' : 'none';
       } catch {
-        attestation = 'error';
+        attestation = contract.source === 'ef-registry' || contract.source === 'sourcify' ? contract.source : 'error';
       }
     }
     return { ...contract, attestation };
