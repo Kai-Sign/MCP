@@ -3,7 +3,8 @@
 services:
   kaisign:
     # Pinned by digest: the enclave identity covers this file, so the image cannot be swapped.
-    image: ghcr.io/kai-sign/kaisign-gateway@sha256:IMAGE_DIGEST_PLACEHOLDER
+    # Built by .github/workflows/gateway-image.yml from commit 6367499 (tag sha-6367499c…).
+    image: ghcr.io/kai-sign/kaisign-gateway@sha256:59686d90558518aa9990a39874ae1f7fbfc4f77b0f994adbc735db9fa7294590
     platform: linux/amd64
     restart: always
     ports:
