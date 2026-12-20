@@ -88,7 +88,9 @@ function nodeLabel(node: RecursiveCallNode, names: Map<string, string | undefine
   const fn = node.functionName ?? node.selector;
   const name = names.get(`${node.chainId}:${node.target}`);
   const where = name ? `${name} ${shortAddress(node.target)}` : shortAddress(node.target);
-  const params = Object.values(node.formatted ?? {})
+  const { '@.value': envelopeValue, ...otherFields } = node.formatted ?? {};
+  const params = [envelopeValue, ...Object.values(otherFields)]
+    .filter(p => p !== undefined)
     .filter(p => typeof p.value === 'string' && p.value.length <= 64 && !p.value.includes('[object Object]'))
     .slice(0, 2)
     .map(p => `${p.label}: ${p.value}`)
