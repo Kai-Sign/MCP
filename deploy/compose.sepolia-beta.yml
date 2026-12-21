@@ -1,0 +1,22 @@
+# Single-instance Sepolia beta; use a trusted HTTPS ingress before exposing it.
+services:
+  kaisign:
+    image: ghcr.io/kai-sign/kaisign-gateway@sha256:59686d90558518aa9990a39874ae1f7fbfc4f77b0f994adbc735db9fa7294590
+    platform: linux/amd64
+    restart: unless-stopped
+    ports:
+      - "${KAISIGN_BIND:-127.0.0.1}:8546:8546"
+    environment:
+      KAISIGN_SHARED: "1"
+      KAISIGN_WALLET_RPC_HOST: "0.0.0.0"
+      KAISIGN_WALLET_RPC_PORT: "8546"
+      KAISIGN_CHAIN_ID: "11155111"
+      KAISIGN_AUTO_APPROVE: "none"
+      KAISIGN_SHARED_AI: "off"
+      KAISIGN_APPROVAL_TIMEOUT_SECONDS: "180"
+      KAISIGN_DATA_DIR: /data
+      KAISIGN_BETA_NOTICE: "Ethereum Sepolia beta. Pending approvals can be lost when the service restarts. Keep a backup Sepolia RPC in your wallet."
+    volumes:
+      - kaisign-beta-data:/data
+volumes:
+  kaisign-beta-data: {}
