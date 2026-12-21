@@ -1107,9 +1107,34 @@ function levelThree(view) {
   if (view.submit) {
     const s = view.submit;
     const sub = $('details', 'submit');
-    sub.append($('summary', '', 'Fix this for everyone: submit clear-signing metadata'));
+    sub.append($('summary', '', 'Local metadata draft and registry submission'));
+    const storageKey = 'kaisign-draft:' + s.chainId + ':' + s.address.toLowerCase() + ':' + s.selector;
+    const edit = document.createElement('textarea');
+    edit.rows = 10; edit.style.width = '100%';
+    edit.setAttribute('aria-label', 'Local ERC-7730 draft JSON');
+    try { edit.value = localStorage.getItem(storageKey) || JSON.stringify(s.draft, null, 2); }
+    catch { edit.value = JSON.stringify(s.draft, null, 2); }
+    const saved = $('div', 'small', 'Unverified draft. Saving does not change this approval or submit anything on-chain.');
+    const save = $('button', '', 'Save draft on this device');
+    const checkedDraft = () => {
+      const draft = JSON.parse(edit.value);
+      const deployments = draft?.context?.contract?.deployments;
+      if (!Array.isArray(deployments) || deployments.length !== 1 || deployments[0]?.chainId !== s.chainId || String(deployments[0]?.address).toLowerCase() !== s.address.toLowerCase() || 'includes' in draft) {
+        throw new Error('Use a standalone descriptor bound only to this chain and contract.');
+      }
+      return JSON.stringify(draft, null, 2);
+    };
+    save.onclick = () => {
+      try { localStorage.setItem(storageKey, checkedDraft()); saved.textContent = 'Saved locally. Not verified or submitted.'; }
+      catch (err) { saved.textContent = String(err.message || err); }
+    };
+    sub.append(edit, save, saved);
     const blob = new Blob([JSON.stringify(s.draft, null, 2) + '\\n'], { type: 'application/json' });
     const dl = $('a', 'btn', 'Download draft metadata (ERC-7730)'); dl.href = URL.createObjectURL(blob); dl.download = 'calldata-' + s.address.slice(2, 10) + '.json';
+    dl.onclick = (event) => {
+      try { const json = checkedDraft(); URL.revokeObjectURL(dl.href); dl.href = URL.createObjectURL(new Blob([json], { type: 'application/json' })); }
+      catch (err) { event.preventDefault(); saved.textContent = String(err.message || err); }
+    };
     const ol = $('ol');
     ol.append($('li', '', 'Fill in the TODOs in the draft (labels, intent, formats).'));
     const li2 = $('li'); li2.append('In your own KaiSign MCP (runs on your machine, independent of this node), run '); li2.append($('code', '', 'init_submission_scope')); li2.append(' with your smart-account address.'); ol.append(li2);
