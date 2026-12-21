@@ -93,6 +93,8 @@ When `LIGHT_CLIENT_RPC_URL` points at a Nethermind light client, chains it serve
 
 ## Clear-signing RPC for any wallet (deploy in one click)
 
+**Integrate the endpoints, not the MCP codebase.** You can run the reference gateway or build your own. The wallet POSTs JSON-RPC to `/rpc/<rpcToken>`. The private PWA at `/a/<approvalKey>/` reads pending requests with `GET /a/<approvalKey>/approvals` and submits a decision with `POST /a/<approvalKey>/approvals/<id>/approve` or `/reject`, using `X-KaiSign-Token` for owner API requests. The wallet RPC token must not grant approval access. The relay holds the exact signed bytes and forwards them only on approval; rejection or expiry must not forward them. A metadata-only integration does not need to send signed transactions to KaiSign.
+
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Kai-Sign/MCP)
 
 Deploy your own **alternative RPC endpoint** and add it to any wallet as a custom network. Reads go to an Ethereum RPC provider (public by default, or your own). Every transaction is held, clear-signed, and broadcast only after you approve it on your phone. The approval page is a Home Screen app with push notifications. Setup: [docs/HOSTED_RPC.md](docs/HOSTED_RPC.md) (Render, Railway or Docker).
