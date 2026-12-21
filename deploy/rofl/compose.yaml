@@ -14,11 +14,11 @@ services:
       - KAISIGN_WALLET_RPC_HOST=0.0.0.0
       - KAISIGN_WALLET_RPC_PORT=8546
       - KAISIGN_DATA_DIR=/data
-      - KAISIGN_CHAIN_ID=1
+      - KAISIGN_CHAIN_ID=11155111
       - KAISIGN_APPROVAL_TIMEOUT_SECONDS=180
-      - KAISIGN_BETA_NOTICE=Shared beta running in a TEE on Oasis testnet (ROFL). It may reset or go offline at any time, so keep a backup RPC in your wallet.
+      - KAISIGN_BETA_NOTICE=Shared Ethereum Sepolia beta hosted on Oasis Sapphire Testnet (ROFL). Keep a backup Sepolia RPC in your wallet.
       # Optional ROFL secret (`oasis rofl secret set KAISIGN_WALLET_RPC_UPSTREAM -`): your RPC
-      # provider URL. Empty = chain 1's built-in public RPC.
+      # Sepolia provider URL. Empty = Sepolia's built-in public RPC.
       - KAISIGN_WALLET_RPC_UPSTREAM=${KAISIGN_WALLET_RPC_UPSTREAM}
     volumes:
       - kaisign-data:/data

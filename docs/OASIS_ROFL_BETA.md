@@ -58,7 +58,7 @@ oasis wallet create kaisign-deployer --file.algorithm secp256k1-bip44
 oasis wallet show kaisign-deployer          # fund this address at https://faucet.testnet.oasis.io
 
 # Optional: your own RPC provider URL (stored as an encrypted ROFL secret)
-export KAISIGN_WALLET_RPC_UPSTREAM='https://mainnet.example/your-key'
+export KAISIGN_WALLET_RPC_UPSTREAM='https://sepolia.example/your-key'
 HOURS=4 ./deploy/rofl/deploy-testnet.sh
 ```
 
@@ -78,7 +78,7 @@ Logs (aggregate only): `oasis rofl machine logs`.
 ### Settings that change the enclave identity
 
 `deploy/rofl/compose.yaml` and `rofl.yaml` are covered by the enclave identity. Changing the chain
-(`KAISIGN_CHAIN_ID`, default 1), the banner text, resources, or the image digest requires
+(`KAISIGN_CHAIN_ID`, 11155111 for this Sepolia beta), the banner text, resources, or the image digest requires
 `oasis rofl build && oasis rofl update && oasis rofl deploy`. Secrets
 (`KAISIGN_WALLET_RPC_UPSTREAM`, optionally `ANTHROPIC_API_KEY` together with
 `KAISIGN_SHARED_AI=on` in compose) are not part of the identity. They take effect after
